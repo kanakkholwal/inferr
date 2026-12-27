@@ -125,6 +125,112 @@ struct GdnP {
 }
 unsafe impl DeviceRepr for GdnP {}
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ConvP {
+    bcx: u64,
+    w: u64,
+    ring: u64,
+    y: u64,
+    pos: u64,
+    e: i32,
+    l: i32,
+    slots: i32,
+}
+unsafe impl DeviceRepr for ConvP {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GConvP {
+    proj: u64,
+    stride: i32,
+    w: u64,
+    ring: u64,
+    y: u64,
+    pos: u64,
+    c: i32,
+    l: i32,
+    slots: i32,
+}
+unsafe impl DeviceRepr for GConvP {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GNormP {
+    o: u64,
+    proj: u64,
+    stride: i32,
+    z_off: i32,
+    w: u64,
+    y: u64,
+    nv: i32,
+    eps: f32,
+}
+unsafe impl DeviceRepr for GNormP {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct EmbedP {
+    m: Mat,
+    tok: u64,
+    x: u64,
+}
+unsafe impl DeviceRepr for EmbedP {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ArgP {
+    logits: u64,
+    n: i32,
+    out_tok: u64,
+    tok: u64,
+    pos: u64,
+    hist: u64,
+    rows: i32,
+    chain: i32,
+    advance: i32,
+    commit: u64,
+    phase: u64,
+}
+unsafe impl DeviceRepr for ArgP {}
+
+const OP_EMBED: i32 = 1;
+const OP_MATVEC: i32 = 2;
+const OP_CONV: i32 = 3;
+const OP_ATTN: i32 = 4;
+const OP_GCONV: i32 = 5;
+const OP_GREC: i32 = 6;
+const OP_GNORM: i32 = 7;
+const OP_ARGMAX: i32 = 8;
+
+/// One megakernel instruction; mirrors `struct Op` in decode.cu (param struct copied into blob).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Op {
+    ty: i32,
+    k: i32,
+    nseg: i32,
+    gateup: i32,
+    segs: u64,
+    nvb: i32,
+    pad: i32,
+    blob: [u64; 30],
+}
+unsafe impl DeviceRepr for Op {}
+
+fn blob<T: Copy>(v: &T) -> [u64; 30] {
+    assert!(std::mem::size_of::<T>() <= 240);
+    let mut b = [0u64; 30];
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            v as *const T as *const u8,
+            b.as_mut_ptr() as *mut u8,
+            std::mem::size_of::<T>(),
+        )
+    };
+    b
+}
+
 /// Device copy of one weight matrix; Q6_K split into (q, sc, d) planes for aligned loads.
 struct DMat {
     _bufs: Vec<CudaSlice<u8>>,
@@ -226,6 +332,7 @@ struct Kernels {
     gdn_norm: CudaFunction,
     embed: CudaFunction,
     argmax: CudaFunction,
+    mk: Option<(CudaFunction, u32)>,
     rd: CudaFunction,
 }
 
@@ -280,6 +387,10 @@ pub struct CudaModel {
     desc_dev: CudaSlice<Seg>,
     dry: Cell<bool>,
     pf: RefCell<Option<prefill_host::Prefill>>,
+    /// megakernel program recorder (Some while building) and per-graph op buffers
+    rec: RefCell<Option<Vec<Op>>>,
+    mk_bufs: RefCell<Vec<CudaSlice<u8>>>,
+    bar: CudaSlice<u32>,
 }
 
 /// Launch unless in the descriptor-registering dry pass; records a profiling mark.
@@ -546,6 +657,9 @@ impl CudaModel {
             desc_host: RefCell::new(vec![]),
             dry: Cell::new(false),
             pf: RefCell::new(None),
+            rec: RefCell::new(None),
+            mk_bufs: RefCell::new(vec![]),
+            bar: stream.alloc_zeros::<u32>(2)?,
             cfg,
             ctx,
             stream,
@@ -568,11 +682,13 @@ impl CudaModel {
         ks.dedup();
         let mv_list: String = ks.iter().map(|k| format!("MV({k}) ")).collect();
         let mmv_list: String = ks.iter().map(|k| format!("MMV({k}) ")).collect();
+        let mvc_list: String = ks.iter().map(|k| format!("MVC({k}) ")).collect();
+        let mvp_list: String = ks.iter().map(|k| format!("MVP({k}) ")).collect();
         let extra = std::env::var("INFERR_DEFS")
             .unwrap_or_default()
             .replace(';', "\n");
         let src = format!(
-            "{extra}\n#define NT {nt}\n#define HD {}\n#define NROT {}\n#define GQA {}\n#define MV_LIST {mv_list}\n#define MMV_LIST {mmv_list}\n{SRC}",
+            "{extra}\n#define NT {nt}\n#define HD {}\n#define NROT {}\n#define GQA {}\n#define MV_LIST {mv_list}\n#define MMV_LIST {mmv_list}\n#define MVC_LIST {mvc_list}\n#define MVP_LIST {mvp_list}\n{SRC}",
             c.head_dim,
             c.n_rot,
             c.n_head / c.n_head_kv.max(1)
@@ -649,11 +765,37 @@ impl CudaModel {
             gdn_norm: module.load_function("gdn_norm")?,
             embed: module.load_function("embed")?,
             argmax: module.load_function("argmax_k")?,
+            mk: if nt == 1 {
+                let f = module.load_function("mk")?;
+                let smem = ks.iter().map(|&k| Self::mv_smem(1, k)).max().unwrap_or(0);
+                f.set_attribute(
+                    sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    smem as i32,
+                )?;
+                let occ = f
+                    .occupancy_max_active_blocks_per_multiprocessor(256, smem, None)?
+                    .max(1);
+                if verbose {
+                    eprintln!("mk regs {} smem {smem} blocks/SM {occ}", f.num_regs()?);
+                }
+                Some((f, occ))
+            } else {
+                None
+            },
             rd: module.load_function("rd_bench")?,
             _module: module,
         });
         self.kernels.borrow_mut().insert(nt, k.clone());
         Ok(k)
+    }
+
+    fn cfg_ks(&self) -> Vec<usize> {
+        let c = &self.cfg;
+        let mut ks = vec![c.n_embd, c.n_ff, c.q_dim()];
+        if c.gdn_vheads > 0 {
+            ks.push(c.gdn_v_dim());
+        }
+        ks
     }
 
     fn mmv_smem(nt: usize, k: usize) -> usize {
@@ -766,6 +908,32 @@ impl CudaModel {
         Ok(())
     }
 
+    /// Launches `f` with one param struct, or records it as a megakernel op while building a program.
+    fn op<T: DeviceRepr + Copy>(
+        &self,
+        f: &CudaFunction,
+        cfg: LaunchConfig,
+        label: &'static str,
+        ty: i32,
+        nvb: i32,
+        p: T,
+    ) -> Result<()> {
+        if let Some(r) = self.rec.borrow_mut().as_mut() {
+            r.push(Op {
+                ty,
+                k: 0,
+                nseg: 0,
+                gateup: 0,
+                segs: 0,
+                nvb,
+                pad: 0,
+                blob: blob(&p),
+            });
+            return Ok(());
+        }
+        launch!(self, f, cfg, label; &p)
+    }
+
     fn matvec(
         &self,
         kn: &Kernels,
@@ -809,6 +977,19 @@ impl CudaModel {
         let slot = self.desc_slot(segs)?;
         let sp = self.p(&self.desc_dev) + (slot * std::mem::size_of::<Seg>()) as u64;
         let (nseg, gu) = (segs.len() as i32, gateup as i32);
+        if let Some(r) = self.rec.borrow_mut().as_mut() {
+            r.push(Op {
+                ty: OP_MATVEC,
+                k: k as i32,
+                nseg,
+                gateup: gu,
+                segs: sp,
+                nvb: 0,
+                pad: 0,
+                blob: blob(&pro),
+            });
+            return Ok(());
+        }
         let cfg = LaunchConfig {
             grid_dim: (grid, 1, 1),
             block_dim: (256, 1, 1),
@@ -832,7 +1013,18 @@ impl CudaModel {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
-            launch!(self, &kn.embed, cfg, "embed"; &self.emb.mat, &tok, &x)?;
+            self.op(
+                &kn.embed,
+                cfg,
+                "embed",
+                OP_EMBED,
+                0,
+                EmbedP {
+                    m: self.emb.mat,
+                    tok,
+                    x,
+                },
+            )?;
         }
         let proj = self.p(&self.proj);
         let pos = self.ctl_p(CTL_POS);
@@ -875,7 +1067,17 @@ impl CudaModel {
                         block_dim: (256, 1, 1),
                         shared_mem_bytes: 0,
                     };
-                    launch!(self, &kn.conv, cfg, "conv"; &proj, &cw, &rg, &y, &pos, &ei, &li, &slots)?;
+                    let cp = ConvP {
+                        bcx: proj,
+                        w: cw,
+                        ring: rg,
+                        y,
+                        pos,
+                        e: ei,
+                        l: li,
+                        slots,
+                    };
+                    self.op(&kn.conv, cfg, "conv", OP_CONV, 0, cp)?;
                     let pro = Pro {
                         mode: 0,
                         input: y,
@@ -923,7 +1125,18 @@ impl CudaModel {
                         block_dim: (256, 1, 1),
                         shared_mem_bytes: 0,
                     };
-                    launch!(self, &kn.gdn_conv, cfg, "gdn_conv"; &proj, &st_i, &cw, &rg, &gc, &pos, &cd_i, &l_i, &slots)?;
+                    let gcp = GConvP {
+                        proj,
+                        stride: st_i,
+                        w: cw,
+                        ring: rg,
+                        y: gc,
+                        pos,
+                        c: cd_i,
+                        l: l_i,
+                        slots,
+                    };
+                    self.op(&kn.gdn_conv, cfg, "gdn_conv", OP_GCONV, 0, gcp)?;
                     let gp = GdnP {
                         conv: gc,
                         proj,
@@ -949,7 +1162,15 @@ impl CudaModel {
                         block_dim: (128, 1, 1),
                         shared_mem_bytes: 0,
                     };
-                    launch!(self, &kn.gdn_rec, cfg, "gdn_rec"; &gp)?;
+                    // megakernel blocks have 8 warps = 8 columns, so 16 virtual blocks per head
+                    self.op(
+                        &kn.gdn_rec,
+                        cfg,
+                        "gdn_rec",
+                        OP_GREC,
+                        (nv * c.gdn_state / 8) as i32,
+                        gp,
+                    )?;
                     let (go, nw, y, z_off, nv_i) = (
                         self.p(&self.gout),
                         self.p(norm),
@@ -962,7 +1183,17 @@ impl CudaModel {
                         block_dim: (128, 1, 1),
                         shared_mem_bytes: 0,
                     };
-                    launch!(self, &kn.gdn_norm, cfg, "gdn_norm"; &go, &proj, &st_i, &z_off, &nw, &y, &nv_i, &eps)?;
+                    let gn = GNormP {
+                        o: go,
+                        proj,
+                        stride: st_i,
+                        z_off,
+                        w: nw,
+                        y,
+                        nv: nv_i,
+                        eps,
+                    };
+                    self.op(&kn.gdn_norm, cfg, "gdn_norm", OP_GNORM, nv as i32, gn)?;
                     let pro = Pro {
                         mode: 0,
                         input: y,
@@ -1039,7 +1270,14 @@ impl CudaModel {
                         block_dim: (128, 1, 1),
                         shared_mem_bytes: 0,
                     };
-                    launch!(self, &kn.attn, cfg, "attn"; &a)?;
+                    self.op(
+                        &kn.attn,
+                        cfg,
+                        "attn",
+                        OP_ATTN,
+                        c.n_head_kv as i32 * NSPLIT,
+                        a,
+                    )?;
                     let pro = Pro {
                         mode: 0,
                         input: self.p(&self.ybuf),
@@ -1132,7 +1370,20 @@ impl CudaModel {
             shared_mem_bytes: 0,
         };
         let (cm, ph) = (self.ctl_p(CTL_COMMIT), self.p(&self.phase));
-        launch!(self, &kn.argmax, cfg, "argmax"; &lg, &n, &ot, &tok, &pos, &hist, &rows_i, &chain, &adv, &cm, &ph)
+        let ap = ArgP {
+            logits: lg,
+            n,
+            out_tok: ot,
+            tok,
+            pos,
+            hist,
+            rows: rows_i,
+            chain,
+            advance: adv,
+            commit: cm,
+            phase: ph,
+        };
+        self.op(&kn.argmax, cfg, "argmax", OP_ARGMAX, 0, ap)
     }
 
     /// Captured graph for a step kind (built on first use).
@@ -1147,11 +1398,57 @@ impl CudaModel {
         r?;
         let host = self.desc_host.borrow().clone();
         self.upload_desc(&host)?;
-        self.stream
-            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        let r = self.enqueue_step(kind);
-        let g = self.stream.end_capture(sys::CUgraphInstantiate_flags(0))?;
-        r?;
+        let kn = self.kernels(kind.nt)?;
+        let mk = kn
+            .mk
+            .as_ref()
+            .filter(|_| std::env::var("INFERR_MK").is_ok_and(|v| v == "1"));
+        let g = if let Some((f, occ)) = mk {
+            // megakernel: record the step as an op list, run it with one persistent launch
+            *self.rec.borrow_mut() = Some(vec![]);
+            let r = self.enqueue_step(kind);
+            let ops = self.rec.borrow_mut().take().unwrap_or_default();
+            r?;
+            let bytes: Vec<u8> = ops
+                .iter()
+                .flat_map(|o| {
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            o as *const Op as *const u8,
+                            std::mem::size_of::<Op>(),
+                        )
+                    }
+                    .to_vec()
+                })
+                .collect();
+            let buf = self.stream.clone_htod(&bytes)?;
+            let (opp, nops, bar) = (self.p(&buf), ops.len() as i32, self.p(&self.bar));
+            self.mk_bufs.borrow_mut().push(buf);
+            let smem = self
+                .cfg_ks()
+                .iter()
+                .map(|&k| Self::mv_smem(1, k))
+                .max()
+                .unwrap_or(0) as u32;
+            let cfg = LaunchConfig {
+                grid_dim: (self.nsm * occ, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: smem,
+            };
+            self.stream
+                .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            let r = launch!(self, f, cfg, "mk"; &opp, &nops, &bar);
+            let g = self.stream.end_capture(sys::CUgraphInstantiate_flags(0))?;
+            r?;
+            g
+        } else {
+            self.stream
+                .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            let r = self.enqueue_step(kind);
+            let g = self.stream.end_capture(sys::CUgraphInstantiate_flags(0))?;
+            r?;
+            g
+        };
         let g = Rc::new(g.context("empty graph")?);
         g.upload()?;
         self.graphs.borrow_mut().insert(kind, g.clone());

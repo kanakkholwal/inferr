@@ -399,16 +399,16 @@ __device__ __forceinline__ void prefetch_row(const Mat& m, int row) {
     }
 }
 
+// bid/nblk: (virtual) block index and count, so the megakernel can run this on a persistent grid.
 template <int K>
-__device__ void matvec_impl(const Pro& p, const Seg* s, int nseg, int gateup) {
-    extern __shared__ int4 smem4[];
+__device__ void matvec_impl(const Pro& p, const Seg* s, int nseg, int gateup, int bid, int nblk, signed char* smem) {
     __shared__ float red[32];
-    signed char* xq = (signed char*)smem4;
+    signed char* xq = smem;
     float* xd = (float*)(xq + NT * K);
     float* xs = xd + NT * (K / 32);
 #ifndef NOPREFETCH
     {
-        const int w0 = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+        const int w0 = bid * (blockDim.x >> 5) + (threadIdx.x >> 5);
         int tot = s[0].m.rows;
         if (!gateup) for (int i = 1; i < nseg; i++) tot += s[i].m.rows;
         if (w0 < tot) {
@@ -420,15 +420,15 @@ __device__ void matvec_impl(const Pro& p, const Seg* s, int nseg, int gateup) {
     }
 #endif
 #ifndef NOPRO
-    prologue<K>(p, xq, xd, xs, red);
+    prologue<K>(p, xq, xd, xs, red, 0, NT, bid == 0);
     __syncthreads();
 #endif
     const XQ x = {(const int*)xq, xd, xs};
     int total = s[0].m.rows;
     if (!gateup) for (int i = 1; i < nseg; i++) total += s[i].m.rows;
     const int lane = threadIdx.x & 31;
-    const int nwarps = gridDim.x * (blockDim.x >> 5);
-    const int wid = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int nwarps = nblk * (blockDim.x >> 5);
+    const int wid = bid * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (gateup) {
         for (int r = wid; r < total; r += nwarps) {
             float acc[2][NT] = {};
@@ -472,7 +472,7 @@ __device__ void matvec_impl(const Pro& p, const Seg* s, int nseg, int gateup) {
 
 // Segment descriptors live in a device table: a by-value array indexed at runtime is copied to
 // per-thread local memory.
-#define MV(KK)     extern "C" __global__ void __launch_bounds__(256) matvec_##KK(Pro p, const Seg* __restrict__ s, int nseg, int gateup) {         matvec_impl<KK>(p, s, nseg, gateup);     }
+#define MV(KK)     extern "C" __global__ void __launch_bounds__(256) matvec_##KK(Pro p, const Seg* __restrict__ s, int nseg, int gateup) {         extern __shared__ int4 smem4[];         matvec_impl<KK>(p, s, nseg, gateup, blockIdx.x, gridDim.x, (signed char*)smem4);     }
 MV_LIST
 
 
@@ -713,10 +713,13 @@ MMV_LIST
 
 // LFM short conv. Ring of `slots` past b*x values per channel, slot = pos % slots, so
 // rollback after rejected speculative tokens is free.
-extern "C" __global__ void shortconv(const float* bcx, const float* w, float* ring, float* y, const int* pos, int E, int L, int slots) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+struct ConvP { const float* bcx; const float* w; float* ring; float* y; const int* pos; int E; int L; int slots; };
+
+__device__ void shortconv_body(const ConvP& cp, int c) {
+    const float* bcx = cp.bcx; const float* w = cp.w; float* ring = cp.ring; float* y = cp.y;
+    const int E = cp.E, L = cp.L, slots = cp.slots;
     if (c >= E) return;
-    const int pos0 = *pos;
+    const int pos0 = *cp.pos;
     float wr[16];
     for (int k = 0; k < L; k++) wr[k] = w[c * L + k];
     for (int t = 0; t < NT; t++) {
@@ -739,6 +742,8 @@ extern "C" __global__ void shortconv(const float* bcx, const float* w, float* ri
         ring[(size_t)((pos0 + t) % slots) * E + c] = row[c] * row[2 * E + c];
     }
 }
+
+extern "C" __global__ void shortconv(ConvP cp) { shortconv_body(cp, blockIdx.x * blockDim.x + threadIdx.x); }
 
 struct AttnP {
     const float* qkv; int stride;   // per token row of the projection buffer
@@ -783,16 +788,18 @@ __device__ __forceinline__ void norm_rope(float* v, const float* nw, const float
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128) attn(AttnP a) {
+// Uses warps 0-3; extra warps (megakernel blocks of 256) only join the barriers.
+__device__ void attn_body(const AttnP& a, int kh, int s, int t) {
     __shared__ float qs[GQA][HD];
     __shared__ u16 kn_s[NT][HD], vn_s[NT][HD];
     __shared__ float wm[4][GQA], wl[4][GQA], wacc[4][GQA][HD];
     __shared__ int last;
-    const int kh = blockIdx.x, s = blockIdx.y, t = blockIdx.z;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const bool aw = warp < 4;
     const int pos0 = *a.pos, P = pos0 + t;
     const float* base = a.qkv;
-    for (int tt = warp; tt <= t; tt += 4) {
+    __syncthreads();   // previous body's smem reads are done (megakernel loops this body)
+    for (int tt = warp; aw && tt <= t; tt += 4) {
         const float* row = base + (size_t)tt * a.stride;
         float k[DPL], v[DPL];
 #pragma unroll
@@ -809,7 +816,7 @@ extern "C" __global__ void __launch_bounds__(128) attn(AttnP a) {
             for (int i = 0; i < DPL; i++) { a.kc[o + i] = f2h(k[i]); a.vc[o + i] = f2h(v[i]); }
         }
     }
-    for (int g = warp; g < GQA; g += 4) {
+    for (int g = warp; aw && g < GQA; g += 4) {
         const float* row = base + (size_t)t * a.stride + (kh * GQA + g) * a.q_hs;
         float q[DPL];
 #pragma unroll
@@ -832,7 +839,7 @@ extern "C" __global__ void __launch_bounds__(128) attn(AttnP a) {
 #pragma unroll
         for (int i = 0; i < DPL; i++) acc[g][i] = 0.f;
     }
-    for (int p = pa + warp; p < pb; p += 4) {
+    for (int p = pa + warp; aw && p < pb; p += 4) {
         float k[DPL], v[DPL];
         const u16* kp;
         const u16* vp;
@@ -863,7 +870,7 @@ extern "C" __global__ void __launch_bounds__(128) attn(AttnP a) {
         }
     }
 #pragma unroll
-    for (int g = 0; g < GQA; g++) {
+    for (int g = 0; aw && g < GQA; g++) {
         if (lane == 0) { wm[warp][g] = m[g]; wl[warp][g] = l[g]; }
 #pragma unroll
         for (int i = 0; i < DPL; i++) wacc[warp][g][lane * DPL + i] = acc[g][i];
@@ -907,12 +914,17 @@ extern "C" __global__ void __launch_bounds__(128) attn(AttnP a) {
     if (threadIdx.x == 0) a.counter[t * a.nkv + kh] = 0;
 }
 
+extern "C" __global__ void __launch_bounds__(128) attn(AttnP a) { attn_body(a, blockIdx.x, blockIdx.y, blockIdx.z); }
+
 // ---- gated delta net (Qwen3.5 linear attention) ----
 // Conv over the qkv projection (kernel GDN_L) with a pos-indexed ring of raw inputs, then SiLU.
-extern "C" __global__ void gdn_conv(const float* proj, int stride, const float* w, float* ring, float* y, const int* pos, int C, int L, int slots) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+struct GConvP { const float* proj; int stride; const float* w; float* ring; float* y; const int* pos; int C; int L; int slots; };
+
+__device__ void gdn_conv_body(const GConvP& gp, int c) {
+    const float* proj = gp.proj; const float* w = gp.w; float* ring = gp.ring; float* y = gp.y;
+    const int stride = gp.stride, C = gp.C, L = gp.L, slots = gp.slots;
     if (c >= C) return;
-    const int pos0 = *pos;
+    const int pos0 = *gp.pos;
     float wr[8];
     for (int k = 0; k < L; k++) wr[k] = w[c * L + k];
     for (int t = 0; t < NT; t++) {
@@ -928,6 +940,8 @@ extern "C" __global__ void gdn_conv(const float* proj, int stride, const float* 
     }
     for (int t = 0; t < NT; t++) ring[(size_t)((pos0 + t) % slots) * C + c] = proj[(size_t)t * stride + c];
 }
+
+extern "C" __global__ void gdn_conv(GConvP gp) { gdn_conv_body(gp, blockIdx.x * blockDim.x + threadIdx.x); }
 
 struct GdnP {
     const float* conv;      // [NT][C]: q (nk*S) | k (nk*S) | v (nv*S), post-SiLU
@@ -947,10 +961,11 @@ struct GdnP {
 // Each step first replays the accepted prefix of the previous step's log onto the committed state
 // (S = S*g + k*delta, no dots), stores that, then runs its own tokens and logs them uncommitted.
 // Rejected speculative tokens are thus dropped for free.
-extern "C" __global__ void __launch_bounds__(128) gdn_rec(GdnP p) {
+// Warp w handles state column j0 + w of value head hv.
+__device__ void gdn_rec_body(const GdnP& p, int hv, int j0) {
     constexpr int S = 128;
-    const int hv = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int j = blockIdx.y * 4 + warp;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int j = j0 + warp;
     const int kh = hv % p.nk;
     const int C = (2 * p.nk + p.nv) * S;
     const int ph = *p.phase, n_old = *p.commit;
@@ -992,23 +1007,31 @@ extern "C" __global__ void __launch_bounds__(128) gdn_rec(GdnP p) {
             p.out[(size_t)t * p.nv * S + hv * S + j] = o * scale;
             p.log_d[ph * ld + ((size_t)t * p.nv + hv) * S + j] = delta;
         }
-        if (blockIdx.y == 0 && warp == 0) {
+        if (j == 0) {
             if (hv < p.nk) *(float4*)(p.log_k + ph * lk + ((size_t)t * p.nk + hv) * S + lane * 4) = make_float4(k[0], k[1], k[2], k[3]);
             if (lane == 0) p.log_g[ph * lg + (size_t)t * p.nv + hv] = decay;
         }
     }
 }
 
-// out = rmsnorm_head(o) * w * silu(z); block = (head, token), 128 threads.
-extern "C" __global__ void gdn_norm(const float* o, const float* proj, int stride, int z_off, const float* w, float* y, int nv, float eps) {
+extern "C" __global__ void __launch_bounds__(128) gdn_rec(GdnP p) { gdn_rec_body(p, blockIdx.x, blockIdx.y * 4); }
+
+struct GNormP { const float* o; const float* proj; int stride; int z_off; const float* w; float* y; int nv; float eps; };
+
+// out = rmsnorm_head(o) * w * silu(z) for (head, token); threads >= 128 only join the reduction.
+__device__ void gdn_norm_body(const GNormP& g, int hv, int t) {
     __shared__ float red[32];
-    const int hv = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
-    const size_t base = (size_t)t * nv * 128 + hv * 128;
-    const float v = o[base + i];
-    const float rn = rsqrtf(block_sum(v * v, red) / 128.f + eps);
-    const float z = proj[(size_t)t * stride + z_off + hv * 128 + i];
-    y[base + i] = v * rn * w[i] * z / (1.f + __expf(-z));
+    const int i = threadIdx.x;
+    const bool act = i < 128;
+    const size_t base = (size_t)t * g.nv * 128 + hv * 128;
+    const float v = act ? g.o[base + i] : 0.f;
+    const float rn = rsqrtf(block_sum(v * v, red) / 128.f + g.eps);
+    if (!act) return;
+    const float z = g.proj[(size_t)t * g.stride + g.z_off + hv * 128 + i];
+    g.y[base + i] = v * rn * g.w[i] * z / (1.f + __expf(-z));
 }
+
+extern "C" __global__ void gdn_norm(GNormP g) { gdn_norm_body(g, blockIdx.x, blockIdx.y); }
 
 __device__ float deq(const Mat& m, int row, int i) {
     const int nb = m.K >> 8, b = i >> 8, j = i & 255;
@@ -1036,17 +1059,25 @@ __device__ float deq(const Mat& m, int row, int i) {
     return ((const float*)m.q)[(size_t)row * m.K + i];
 }
 
-extern "C" __global__ void embed(Mat m, const int* tok, float* x) {
-    const int t = blockIdx.x, id = tok[t];
-    for (int i = threadIdx.x; i < m.K; i += blockDim.x) x[(size_t)t * m.K + i] = deq(m, id, i);
+struct EmbedP { Mat m; const int* tok; float* x; };
+
+__device__ void embed_body(const EmbedP& e, int t) {
+    const int id = e.tok[t];
+    for (int i = threadIdx.x; i < e.m.K; i += blockDim.x) e.x[(size_t)t * e.m.K + i] = deq(e.m, id, i);
 }
+
+extern "C" __global__ void embed(EmbedP e) { embed_body(e, blockIdx.x); }
 
 // Greedy pick per logits row (block = row). chain: the last row's pick becomes the next input and
 // pos advances, so decode loops replay the graph without any host sync per token.
-extern "C" __global__ void argmax_k(const float* logits, int n, int* out_tok, int* tok, int* pos, int* hist, int rows, int chain, int advance, int* commit, int* phase) {
+struct ArgP { const float* logits; int n; int* out_tok; int* tok; int* pos; int* hist; int rows; int chain; int advance; int* commit; int* phase; };
+
+__device__ void argmax_body(const ArgP& a, int row) {
     __shared__ float bv[32];
     __shared__ int bi[32];
-    const float* lg = logits + (size_t)blockIdx.x * n;
+    const float* logits = a.logits; const int n = a.n, rows = a.rows, chain = a.chain, advance = a.advance;
+    int* out_tok = a.out_tok; int* tok = a.tok; int* pos = a.pos; int* hist = a.hist; int* commit = a.commit; int* phase = a.phase;
+    const float* lg = logits + (size_t)row * n;
     float v = -3.4e38f;
     int idx = 0;
     for (int i = threadIdx.x; i < n; i += blockDim.x) { const float x = lg[i]; if (x > v) { v = x; idx = i; } }
@@ -1069,19 +1100,134 @@ extern "C" __global__ void argmax_k(const float* logits, int n, int* out_tok, in
         if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
     }
     if (l != 0) return;
-    out_tok[blockIdx.x] = idx;
+    out_tok[row] = idx;
     // GDN log bookkeeping: flip the log half; chained steps commit every token
-    if (blockIdx.x == rows - 1) {
+    if (row == rows - 1) {
         *phase ^= 1;
         if (chain) *commit = advance;
     }
-    if (chain && blockIdx.x == rows - 1) {
+    if (chain && row == rows - 1) {
         const int p = *pos + advance;
         tok[0] = idx;
         hist[p] = idx;
         *pos = p;
     }
 }
+
+extern "C" __global__ void argmax_k(ArgP a) { argmax_body(a, blockIdx.x); }
+
+// ---- decode megakernel (NT = 1), opt-in via INFERR_MK=1 ----
+// Decision (architecture): kept off. One persistent kernel walks an op list with grid barriers and
+// L2-prefetches the next op's rows, but it inherits the worst op's registers (128 LFM3, 255 Qwen3.5)
+// so every op runs at 1-2 blocks/SM, and ~120 barriers/token cost what the prefetch saves:
+// LFM3 138 vs 145.5 tok/s, Qwen3.5 51.3 vs 58.3 (graphs). Capping regs to 64 spills (98 tok/s).
+#define OP_EMBED 1
+#define OP_MATVEC 2
+#define OP_CONV 3
+#define OP_ATTN 4
+#define OP_GCONV 5
+#define OP_GREC 6
+#define OP_GNORM 7
+#define OP_ARGMAX 8
+
+struct Op {
+    int type; int k; int nseg; int gateup;
+    const Seg* segs;
+    int nvb;              // virtual blocks (attn: nkv*nsplit; grec: nv*S/8; gnorm: nv)
+    int pad;
+    unsigned long long blob[30];   // the op's param struct (Pro / ConvP / AttnP / ...)
+};
+
+// Sense-reversing barrier on a zeroed counter pair; all blocks are co-resident by construction.
+__device__ __forceinline__ void grid_sync(unsigned* bar, unsigned nblk) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        volatile unsigned* gen = bar + 1;
+        const unsigned g = *gen;
+        __threadfence();
+        if (atomicAdd(bar, 1) == nblk - 1) {
+            bar[0] = 0;
+            __threadfence();
+            atomicAdd(bar + 1, 1);
+        } else {
+            while (*gen == g) {}
+        }
+        __threadfence();
+    }
+    __syncthreads();
+}
+
+template <int K>
+__device__ __forceinline__ void prefetch_first(const Seg* s, int nseg, int gateup, int bid) {
+    const int w0 = bid * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int tot = s[0].m.rows;
+    if (!gateup) for (int i = 1; i < nseg; i++) tot += s[i].m.rows;
+    if (w0 >= tot) return;
+    int lr;
+    const Seg* sg = seg_of(s, gateup ? 1 : nseg, w0, lr);
+    prefetch_row<K>(sg->m, lr);
+    if (gateup) prefetch_row<K>(s[1].m, w0);
+}
+
+#define MVC(KK) case KK: matvec_impl<KK>(*(const Pro*)op.blob, op.segs, op.nseg, op.gateup, bid, nblk, (signed char*)mk_smem); break;
+#define MVP(KK) case KK: prefetch_first<KK>(nx.segs, nx.nseg, nx.gateup, bid); break;
+
+#ifndef MK_MINB
+#define MK_MINB 1
+#endif
+#if NT == 1
+extern "C" __global__ void __launch_bounds__(256, MK_MINB) mk(const Op* __restrict__ ops, int nops, unsigned* bar) {
+    extern __shared__ int4 mk_smem[];
+    const int bid = blockIdx.x, nblk = gridDim.x;
+    for (int i = 0; i < nops; i++) {
+        const Op& op = ops[i];
+        switch (op.type) {
+        case OP_EMBED:
+            if (bid == 0) embed_body(*(const EmbedP*)op.blob, 0);
+            break;
+        case OP_MATVEC:
+            switch (op.k) { MVC_LIST }
+            break;
+        case OP_CONV: {
+            const ConvP& c = *(const ConvP*)op.blob;
+            for (int ch = bid * blockDim.x + threadIdx.x; ch < c.E; ch += nblk * blockDim.x) shortconv_body(c, ch);
+            break;
+        }
+        case OP_GCONV: {
+            const GConvP& c = *(const GConvP*)op.blob;
+            for (int ch = bid * blockDim.x + threadIdx.x; ch < c.C; ch += nblk * blockDim.x) gdn_conv_body(c, ch);
+            break;
+        }
+        case OP_ATTN: {
+            const AttnP& a = *(const AttnP*)op.blob;
+            for (int vb = bid; vb < op.nvb; vb += nblk) attn_body(a, vb % a.nkv, vb / a.nkv, 0);
+            break;
+        }
+        case OP_GREC: {
+            const GdnP& g = *(const GdnP*)op.blob;
+            const int per = 128 / (blockDim.x >> 5);   // column blocks per head
+            for (int vb = bid; vb < op.nvb; vb += nblk) gdn_rec_body(g, vb / per, (vb % per) * (blockDim.x >> 5));
+            break;
+        }
+        case OP_GNORM: {
+            const GNormP& g = *(const GNormP*)op.blob;
+            for (int vb = bid; vb < op.nvb; vb += nblk) { gdn_norm_body(g, vb, 0); __syncthreads(); }
+            break;
+        }
+        case OP_ARGMAX:
+            if (bid == 0) argmax_body(*(const ArgP*)op.blob, 0);
+            break;
+        }
+        if (i + 1 < nops) {
+            const Op& nx = ops[i + 1];
+            if (nx.type == OP_MATVEC) {
+                switch (nx.k) { MVP_LIST }
+            }
+            grid_sync(bar, nblk);
+        }
+    }
+}
+#endif
 
 extern "C" __global__ void rd_bench(const uint4* __restrict__ a, unsigned long long n, unsigned* out) {
     unsigned acc = 0;
