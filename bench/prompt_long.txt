@@ -1,0 +1,19 @@
+# Batch-1 decode speed + memory: evidence survey (2026-12-27)
+
+Target: RTX 3050 Laptop 4 GB (sm_86, ~192 GB/s, ~2 GB free), Ryzen 7 7435HS (Zen3+, AVX2), 16 GB DDR5.
+Tags: [V] read at source, [S] number from search snippet of the primary source, [U] unverified / secondary / self-reported.
+Applicability: H / M / L for our hardware + models.
+
+## 0. Facts that change the plan
+
+- Qwen3.5-4B Q4_K_M GGUF is 2.74 GB (IQ4_XS 2.48 GB, Q3_K_M 2.29 GB). It does NOT fit in ~2 GB free VRAM, so it is a CPU/GPU split model like Gemma4 E4B. [V] https://huggingface.co/api/models/unsloth/Qwen3.5-4B-GGUF/tree/main
+- Qwen3.5-4B config: 32 layers (24 linear_attention GDN + 8 full_attention, every 4th), 4 KV heads, head_dim 256, tied embeddings, vocab 248320, `mtp_num_hidden_layers: 1`. Ships an MTP head. [V] https://huggingface.co/Qwen/Qwen3.5-4B/raw/main/config.json
+- LFM3-1.7B: 24 layers = 13 gated short conv (kernel 7) + 5 SWA (window 256) + 6 global GQA; 128K vocab. Liquid ships official DFlash2 and DSpark drafters, incl. GGUF. [S] https://docs.liquid.ai/lfm/models/lfm3-1.7b , https://www.liquid.ai/blog/lfm3
+- Gemma4 E4B: 4.5B effective, 8B with PLE tables; 42 layers; SWA + KV sharing across layers (`n_kv_shared_layers`). `-ot "per_layer_token_embd\.weight=CPU"` gives 4.7 GB VRAM at Q8 "with no discernible downside" (PLE is a row lookup per token). [S] https://huggingface.co/blog/gemma4 , [U] https://www.reddit.com/r/LocalLLaMA/comments/1sd5utm/
+- Gemma4 E4B has an official MTP "assistant" drafter (4 layers, reuses target KV + activations, clustered sparse LM head on E2B/E4B). llama.cpp support for E2B/E4B assistants merged in #24282. [S] https://gemma.ai/tutorials/visual-guides/mtp/ , https://github.com/ggml-org/llama.cpp/pull/24282
+- llama.cpp is a moving target: it already has CUDA graphs, PDL (`ggml_cuda_pdl_sync` in mmvq), mmvq gate/up+GLU fusion, fused RMS_NORM+MUL+ROPE, fused GDN decode (conv state + prologue), MTP, DFlash, DSpark, ngram speculators. Beating it needs things it structurally cannot do, not re-implementing what it has.
+
+## 1. Megakernels / persistent kernels
+
+- Hazy "No Bubbles" Llama-3.2-1B BF16 megakernel: H100 ~2.5x vLLM, >1.5x SGLang; B200 >3.5x vLLM; 78% of HBM BW used vs <=50% for vLLM/SGLang; <1 ms/forward on H100, <680 us on B200. [V] https://hazyresearch.stanford.edu/blog/2025-05-27-no-bubbles
+  - Tricks: on-GPU interpreter, per-SM instruction schedule built once on host and reused; fused instrs (RMSNorm+QKV+RoPE, attn, O-proj+residual, RMSNor

@@ -1,0 +1,5 @@
+target/
+.dl/
+vendor/
+.local/
+notes/

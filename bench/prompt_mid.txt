@@ -1,0 +1,9 @@
+# Batch-1 decode speed + memory: evidence survey (2026-12-27)
+
+Target: RTX 3050 Laptop 4 GB (sm_86, ~192 GB/s, ~2 GB free), Ryzen 7 7435HS (Zen3+, AVX2), 16 GB DDR5.
+Tags: [V] read at source, [S] number from search snippet of the primary source, [U] unverified / secondary / self-reported.
+Applicability: H / M / L for our hardware + models.
+
+## 0. Facts that change the plan
+
+- Qwen3.5-4B Q4_K_M GGUF is 2.74 GB
