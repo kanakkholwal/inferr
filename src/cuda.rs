@@ -186,6 +186,18 @@ struct Kv {
     cap: i32,
 }
 
+/// Host copy of the sequence state after `tokens` (prompt cache entry).
+pub struct Snapshot {
+    pub tokens: Vec<u32>,
+    bufs: Vec<Vec<u8>>,
+}
+
+impl Snapshot {
+    pub fn bytes(&self) -> usize {
+        self.bufs.iter().map(|b| b.len()).sum()
+    }
+}
+
 /// Sandwich (LFM3): x += pn(mixer(n(x))); x += pn2(ffn(n2(x))). Pre-norm (Qwen): no pn/pn2, and
 /// post_attn_norm is the FFN input norm.
 struct Layer {
@@ -1206,6 +1218,71 @@ impl CudaModel {
         if grew {
             self.graphs.borrow_mut().clear();
         }
+        Ok(())
+    }
+
+    /// Copies the sequence state for positions 0..len to host memory. Valid only when every token
+    /// is committed (right after `prefill_bulk`); KV prefixes are contiguous thanks to the
+    /// position-major layout, rings and GDN state are copied whole.
+    pub fn snapshot(&self, tokens: &[u32]) -> Result<Snapshot> {
+        let len = tokens.len();
+        let mut bufs: Vec<Vec<u8>> = vec![];
+        let mut grab = |ptr: u64, bytes: usize| -> Result<()> {
+            let mut v = vec![0u8; bytes];
+            unsafe {
+                cudarc::driver::result::memcpy_dtoh_async(&mut v, ptr, self.stream.cu_stream())?
+            };
+            bufs.push(v);
+            Ok(())
+        };
+        for l in &self.layers {
+            match &l.mixer {
+                Mixer::Attn { kv, swa, .. } => {
+                    let kv = kv.borrow();
+                    let slots = if *swa { kv.cap as usize } else { len };
+                    let bytes = slots * self.cfg.kv_dim() * 2;
+                    grab(self.p(&kv.kc), bytes)?;
+                    grab(self.p(&kv.vc), bytes)?;
+                }
+                Mixer::Conv { ring, .. } => grab(self.p(ring), ring.len() * 4)?,
+                Mixer::Gdn { ring, state, .. } => {
+                    grab(self.p(ring), ring.len() * 4)?;
+                    grab(self.p(state), state.len() * 4)?;
+                }
+            }
+        }
+        self.stream.synchronize()?;
+        Ok(Snapshot {
+            tokens: tokens.to_vec(),
+            bufs,
+        })
+    }
+
+    /// Restores a snapshot; the next step continues at position `s.tokens.len()`.
+    pub fn restore(&self, s: &Snapshot) -> Result<()> {
+        self.ensure_ctx(s.tokens.len() + NT_MAX)?;
+        let mut it = s.bufs.iter();
+        let mut put = |ptr: u64| -> Result<()> {
+            let v = it.next().context("snapshot layout mismatch")?;
+            unsafe { cudarc::driver::result::memcpy_htod_async(ptr, v, self.stream.cu_stream())? };
+            Ok(())
+        };
+        for l in &self.layers {
+            match &l.mixer {
+                Mixer::Attn { kv, .. } => {
+                    let kv = kv.borrow();
+                    put(self.p(&kv.kc))?;
+                    put(self.p(&kv.vc))?;
+                }
+                Mixer::Conv { ring, .. } => put(self.p(ring))?,
+                Mixer::Gdn { ring, state, .. } => {
+                    put(self.p(ring))?;
+                    put(self.p(state))?;
+                }
+            }
+        }
+        self.set_commit(0)?;
+        self.stream.synchronize()?;
         Ok(())
     }
 

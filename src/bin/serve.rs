@@ -89,10 +89,17 @@ fn handle(e: &mut Engine, tok: &Tokenizer, model_id: &str, s: &mut TcpStream) ->
                 top_k: req["top_k"].as_u64().unwrap_or(40) as usize,
                 spec: req["speculative"].as_bool().unwrap_or(true),
                 seed: req["seed"].as_u64().unwrap_or(0x9e3779b97f4a7c15),
+                cache_points: vec![],
             };
             let thinking = req["enable_thinking"].as_bool().unwrap_or(false);
             let stream = req["stream"].as_bool().unwrap_or(false);
             let ids = tok.encode(&e.chat_prompt(&msgs, thinking));
+            let mut p = p;
+            // the system message is shared across conversations: give it its own cache snapshot
+            if msgs.len() > 1 && msgs[0].0 == "system" {
+                p.cache_points
+                    .push(tok.encode(&e.chat_head(&msgs[..1], thinking)).len());
+            }
             let id = format!("chatcmpl-{}", now());
             let created = now();
             if stream {
@@ -128,7 +135,7 @@ fn handle(e: &mut Engine, tok: &Tokenizer, model_id: &str, s: &mut TcpStream) ->
                 })?
             };
             let usage = json!({"prompt_tokens": st.prompt_tokens, "completion_tokens": st.gen_tokens, "total_tokens": st.prompt_tokens + st.gen_tokens,
-                "inferr": {"reused_prompt_tokens": st.reused_tokens, "prefill_tok_s": (st.prompt_tokens - st.reused_tokens) as f64 / st.prefill_s.max(1e-9),
+                "inferr": {"reused_prompt_tokens": st.reused_tokens, "cached_prompt_tokens": st.cached_tokens, "prefill_tok_s": (st.prompt_tokens - st.reused_tokens) as f64 / st.prefill_s.max(1e-9),
                     "decode_tok_s": st.gen_tokens as f64 / st.decode_s.max(1e-9), "steps": st.steps}});
             eprintln!(
                 "req: prompt {} (reused {}) gen {} | prefill {:.0} tok/s decode {:.1} tok/s",

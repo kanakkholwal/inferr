@@ -266,6 +266,44 @@ fn main() -> Result<()> {
                 );
             }
         }
+        "cachetest" => {
+            // restore must reproduce the exact state: same suffix path, bit-identical logits
+            let m = CudaModel::load(&g, 8192)?;
+            let split = ids.len() - 40;
+            m.prefill_bulk(&ids[..split], 0)?;
+            m.stream.synchronize()?;
+            let t = Instant::now();
+            let snap = m.snapshot(&ids[..split])?;
+            let ts = t.elapsed().as_secs_f64();
+            m.prefill(&ids[split..], split, a.nt)?;
+            m.stream.synchronize()?;
+            let la = m.read_logits(0)?;
+            let junk: Vec<u32> = ids.iter().rev().take(300).copied().collect();
+            m.prefill(&junk, 0, a.nt)?;
+            m.stream.synchronize()?;
+            let t = Instant::now();
+            m.restore(&snap)?;
+            let tr = t.elapsed().as_secs_f64();
+            m.prefill(&ids[split..], split, a.nt)?;
+            m.stream.synchronize()?;
+            let lb = m.read_logits(0)?;
+            let d = la
+                .iter()
+                .zip(&lb)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max);
+            let t = Instant::now();
+            m.prefill(&ids, 0, a.nt)?;
+            m.stream.synchronize()?;
+            let tf = t.elapsed().as_secs_f64();
+            println!(
+                "snapshot {:.1} MiB in {:.1} ms, restore {:.1} ms, full prefill {:.1} ms; logits max diff {d}",
+                snap.bytes() as f64 / 1048576.0,
+                ts * 1e3,
+                tr * 1e3,
+                tf * 1e3
+            );
+        }
         c => anyhow::bail!("unknown command {c}"),
     }
     Ok(())

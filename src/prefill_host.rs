@@ -670,29 +670,39 @@ impl CudaModel {
 
     /// Prompt ingestion: GEMM chunks for the bulk, decode graphs for the last <= 16 tokens.
     pub fn prefill_big(&self, toks: &[u32], pos0: usize) -> Result<()> {
+        let tail = toks.len().min(NT_MAX);
+        let bulk = toks.len() - tail;
+        if bulk > 0 {
+            self.prefill_bulk(&toks[..bulk], pos0)?;
+        } else if pos0 == 0 {
+            self.reset_state()?;
+        }
+        self.prefill_small(&toks[bulk..], pos0 + bulk, NT_MAX)
+    }
+
+    /// GEMM-only ingestion of all `toks` from `pos0`. Ends with every token committed (no pending
+    /// speculative log), which is the state a prompt-cache snapshot needs.
+    pub fn prefill_bulk(&self, toks: &[u32], pos0: usize) -> Result<()> {
+        self.ensure_ctx(pos0 + toks.len() + NT_MAX)?;
         if pos0 == 0 {
             self.reset_state()?;
         }
-        let tail = toks.len().min(NT_MAX);
-        let bulk = toks.len() - tail;
+        let p = self.prefill_ctx()?;
         let mut i = 0;
-        if bulk > 0 {
-            let p = self.prefill_ctx()?;
-            while i < bulk {
-                let n = p.np.min(bulk - i);
-                self.set_pos(pos0 + i)?;
-                let v: Vec<i32> = toks[i..i + n].iter().map(|&t| t as i32).collect();
-                unsafe {
-                    cudarc::driver::result::memcpy_htod_async(
-                        self.p(&p.tok),
-                        &v,
-                        self.stream.cu_stream(),
-                    )?
-                };
-                self.prefill_chunk(&p, n)?;
-                i += n;
-            }
+        while i < toks.len() {
+            let n = p.np.min(toks.len() - i);
+            self.set_pos(pos0 + i)?;
+            let v: Vec<i32> = toks[i..i + n].iter().map(|&t| t as i32).collect();
+            unsafe {
+                cudarc::driver::result::memcpy_htod_async(
+                    self.p(&p.tok),
+                    &v,
+                    self.stream.cu_stream(),
+                )?
+            };
+            self.prefill_chunk(&p, n)?;
+            i += n;
         }
-        self.prefill_small(&toks[bulk..], pos0 + bulk, NT_MAX)
+        Ok(())
     }
 }

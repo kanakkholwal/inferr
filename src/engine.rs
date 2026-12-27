@@ -1,4 +1,4 @@
-use crate::cuda::{CudaModel, NT_MAX, StepKind};
+use crate::cuda::{CudaModel, NT_MAX, Snapshot, StepKind};
 use crate::model::Arch;
 use crate::spec::NgramDraft;
 use crate::tokenizer::Tokenizer;
@@ -13,6 +13,8 @@ pub struct GenParams {
     /// n-gram speculative decoding (greedy only; exact up to numerical near-ties)
     pub spec: bool,
     pub seed: u64,
+    /// prompt positions worth a prompt-cache snapshot (e.g. end of the system message)
+    pub cache_points: Vec<usize>,
 }
 
 impl Default for GenParams {
@@ -24,6 +26,7 @@ impl Default for GenParams {
             top_k: 40,
             spec: true,
             seed: 0x9e3779b97f4a7c15,
+            cache_points: vec![],
         }
     }
 }
@@ -32,6 +35,8 @@ impl Default for GenParams {
 pub struct GenStats {
     pub prompt_tokens: usize,
     pub reused_tokens: usize,
+    /// tokens restored from a prompt-cache snapshot (subset of reused_tokens)
+    pub cached_tokens: usize,
     pub gen_tokens: usize,
     pub prefill_s: f64,
     pub decode_s: f64,
@@ -45,6 +50,10 @@ pub struct Engine {
     ctx: Vec<u32>,
     stops: Vec<u32>,
     sizes: Vec<usize>,
+    /// prompt cache in host RAM: (snapshot, last use), LRU-evicted past `cache_cap` bytes
+    cache: Vec<(Snapshot, u64)>,
+    cache_cap: usize,
+    clock: u64,
 }
 
 impl Engine {
@@ -71,12 +80,32 @@ impl Engine {
                 chain: true,
             })?;
         }
+        let mb: usize = std::env::var("INFERR_CACHE_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256);
         Ok(Engine {
             m,
             ctx: vec![],
             stops,
             sizes,
+            cache: vec![],
+            cache_cap: mb << 20,
+            clock: 0,
         })
+    }
+
+    /// Rendered messages without the generation opener; a prefix of `chat_prompt` for the same
+    /// messages, so its token count marks a cacheable boundary (e.g. end of the system message).
+    pub fn chat_head(&self, msgs: &[(String, String)], thinking: bool) -> String {
+        let s = self.chat_prompt(msgs, thinking);
+        let opener = s
+            .rfind(
+                "<|im_start|>assistant
+",
+            )
+            .unwrap_or(s.len());
+        s[..opener].to_string()
     }
 
     /// ChatML-style prompt for the supported model families.
@@ -106,6 +135,24 @@ impl Engine {
         s
     }
 
+    fn cache_put(&mut self, snap: Snapshot) {
+        if snap.bytes() > self.cache_cap {
+            return;
+        }
+        self.clock += 1;
+        self.cache.push((snap, self.clock));
+        while self.cache.iter().map(|(s, _)| s.bytes()).sum::<usize>() > self.cache_cap {
+            let lru = self
+                .cache
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(i, _)| i)
+                .unwrap();
+            self.cache.remove(lru);
+        }
+    }
+
     /// Runs tiny generations through both prefill paths so the first real request isn't cold.
     pub fn warm_up(&mut self) -> Result<()> {
         let p = GenParams {
@@ -118,6 +165,7 @@ impl Engine {
         self.generate(&short, &p, |_| true)?;
         self.generate(&long, &p, |_| true)?;
         self.ctx.clear();
+        self.cache.clear();
         Ok(())
     }
 
@@ -127,13 +175,14 @@ impl Engine {
         p: &GenParams,
         mut on_tok: impl FnMut(u32) -> bool,
     ) -> Result<GenStats> {
-        let m = &self.m;
         let mut st = GenStats {
             prompt_tokens: prompt.len(),
             ..Default::default()
         };
-        // continue from committed state when the prompt extends it (chat turns)
-        let reuse = if !self.ctx.is_empty()
+        let t0 = std::time::Instant::now();
+        // continue from committed state when the prompt extends it (chat turns), else restore the
+        // longest cached prefix
+        let mut start = if !self.ctx.is_empty()
             && self.ctx.len() < prompt.len()
             && prompt.starts_with(&self.ctx)
         {
@@ -141,9 +190,48 @@ impl Engine {
         } else {
             0
         };
-        st.reused_tokens = reuse;
-        let t0 = std::time::Instant::now();
-        m.prefill(&prompt[reuse..], reuse, NT_MAX)?;
+        if start == 0 {
+            let best = self
+                .cache
+                .iter()
+                .enumerate()
+                .filter(|(_, (s, _))| {
+                    s.tokens.len() < prompt.len() && prompt.starts_with(&s.tokens)
+                })
+                .max_by_key(|(_, (s, _))| s.tokens.len())
+                .map(|(i, _)| i);
+            if let Some(i) = best {
+                self.clock += 1;
+                self.cache[i].1 = self.clock;
+                self.m.restore(&self.cache[i].0)?;
+                start = self.cache[i].0.tokens.len();
+                st.cached_tokens = start;
+            }
+        }
+        st.reused_tokens = start;
+        // snapshot at caller boundaries and at the end of the bulk (GEMM) part of long prompts
+        let mut points: Vec<usize> = p
+            .cache_points
+            .iter()
+            .copied()
+            .filter(|&b| b > start && b + NT_MAX <= prompt.len())
+            .collect();
+        let bulk_end = prompt.len() - NT_MAX.min(prompt.len());
+        if bulk_end > start + 2 * NT_MAX {
+            points.push(bulk_end);
+        }
+        points.sort();
+        points.dedup();
+        for b in points {
+            self.m.prefill_bulk(&prompt[start..b], start)?;
+            start = b;
+            if !self.cache.iter().any(|(s, _)| s.tokens == prompt[..b]) {
+                let snap = self.m.snapshot(&prompt[..b])?;
+                self.cache_put(snap);
+            }
+        }
+        let m = &self.m;
+        m.prefill(&prompt[start..], start, NT_MAX)?;
         let mut pos = prompt.len();
         let mut rng = p.seed;
         let greedy = p.temperature <= 0.0;
