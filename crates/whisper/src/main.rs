@@ -4,7 +4,7 @@ use inferr_proto::backend::{
     HealthMessage, ModelOptions, Reply, Result as RpcResult, TranscriptRequest, TranscriptResult,
     TranscriptSegment,
 };
-use inferr_proto::{Backend, BackendServer};
+use inferr_proto::{Backend, util};
 use std::sync::{Arc, Mutex};
 use tonic::{Request, Response, Status};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
@@ -12,17 +12,6 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 #[derive(Default)]
 struct Whisper {
     ctx: Arc<Mutex<Option<WhisperContext>>>,
-}
-
-fn model_path(o: &ModelOptions) -> String {
-    if !o.model_file.is_empty() {
-        o.model_file.clone()
-    } else {
-        std::path::Path::new(&o.model_path)
-            .join(&o.model)
-            .to_string_lossy()
-            .into_owned()
-    }
 }
 
 /// Defaults to half the logical CPUs (physical cores on SMT machines): ggml's spinning
@@ -43,40 +32,29 @@ fn threads(n: u32) -> i32 {
 #[tonic::async_trait]
 impl Backend for Whisper {
     async fn health(&self, _: Request<HealthMessage>) -> Result<Response<Reply>, Status> {
-        Ok(Response::new(Reply {
-            message: b"OK".to_vec(),
-            ..Default::default()
-        }))
+        Ok(util::health_ok())
     }
 
     async fn load_model(&self, req: Request<ModelOptions>) -> Result<Response<RpcResult>, Status> {
-        let path = model_path(req.get_ref());
+        let path = util::model_file(req.get_ref());
         let mut params = WhisperContextParameters::default();
         params.use_gpu(cfg!(feature = "cuda"));
         let res =
             tokio::task::spawn_blocking(move || WhisperContext::new_with_params(&path, params))
                 .await
                 .map_err(|e| Status::internal(e.to_string()))?;
-        let (success, message) = match res {
+        Ok(match res {
             Ok(ctx) => {
                 *self.ctx.lock().unwrap() = Some(ctx);
-                (true, "loaded".to_string())
+                util::ok("loaded")
             }
-            Err(e) => (false, e.to_string()),
-        };
-        Ok(Response::new(RpcResult {
-            success,
-            message,
-            ..Default::default()
-        }))
+            Err(e) => util::fail(e.to_string()),
+        })
     }
 
     async fn free(&self, _: Request<HealthMessage>) -> Result<Response<RpcResult>, Status> {
         *self.ctx.lock().unwrap() = None;
-        Ok(Response::new(RpcResult {
-            success: true,
-            ..Default::default()
-        }))
+        Ok(util::ok("freed"))
     }
 
     async fn audio_transcription(
@@ -158,14 +136,8 @@ fn transcribe(
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     whisper_rs::install_logging_hooks();
     eprintln!("{}", whisper_rs::print_system_info());
-    let addr = inferr_proto::addr_arg("127.0.0.1:50051").parse()?;
-    eprintln!("inferr-whisper listening on {addr}");
-    tonic::transport::Server::builder()
-        .add_service(BackendServer::new(Whisper::default()))
-        .serve(addr)
-        .await?;
-    Ok(())
+    util::serve("inferr-whisper", Whisper::default(), "127.0.0.1:50051").await
 }

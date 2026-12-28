@@ -50,7 +50,7 @@ impl CudaModel {
                         Vec::with_capacity(n * 16),
                         Vec::with_capacity(n * 2),
                     );
-                    for blk in data.chunks_exact(210) {
+                    for blk in data.as_chunks::<210>().0 {
                         q.extend_from_slice(&blk[..192]);
                         sc.extend_from_slice(&blk[192..208]);
                         d.extend_from_slice(&blk[208..210]);
@@ -289,6 +289,7 @@ impl CudaModel {
             prof: RefCell::new(None),
             desc_host: RefCell::new(vec![]),
             dry: Cell::new(false),
+            gemm: Cell::new(!crate::settings::get().no_gemm),
             pf: RefCell::new(None),
             rec: RefCell::new(None),
             mk_bufs: RefCell::new(vec![]),

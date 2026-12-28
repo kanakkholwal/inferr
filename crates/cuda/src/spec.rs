@@ -88,7 +88,7 @@ pub fn generate(
         let n = sizes
             .iter()
             .copied()
-            .find(|&s| s >= draft.len() + 1)
+            .find(|&s| s > draft.len())
             .unwrap_or(1);
         let mut toks = vec![last];
         toks.extend_from_slice(&draft[..draft.len().min(n - 1)]);

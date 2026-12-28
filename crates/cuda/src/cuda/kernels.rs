@@ -1,37 +1,9 @@
 use super::*;
 
 impl CudaModel {
-    pub(super) fn kernels(&self, nt: usize) -> Result<Rc<Kernels>> {
-        if let Some(k) = self.kernels.borrow().get(&nt) {
-            return Ok(k.clone());
-        }
-        let c = &self.cfg;
-        let mut ks = self.cfg_ks();
-        ks.sort();
-        ks.dedup();
-        let mv_list: String = ks.iter().map(|k| format!("MV({k}) ")).collect();
-        let mmv_list: String = ks.iter().map(|k| format!("MMV({k}) ")).collect();
-        let mvc_list: String = ks.iter().map(|k| format!("MVC({k}) ")).collect();
-        let mvp_list: String = ks.iter().map(|k| format!("MVP({k}) ")).collect();
-        let extra = std::env::var("INFERR_DEFS")
-            .unwrap_or_default()
-            .replace(';', "\n");
-        let src = format!(
-            "{extra}\n#define NT {nt}\n#define HD {}\n#define NROT {}\n#define GQA {}\n#define MV_LIST {mv_list}\n#define MMV_LIST {mmv_list}\n#define MVC_LIST {mvc_list}\n#define MVP_LIST {mvp_list}\n{SRC}",
-            c.head_dim,
-            c.n_rot,
-            c.n_head / c.n_head_kv.max(1)
-        );
-        let (hd2, nr2) = c.attn_dims(true);
-        let src = if hd2 != c.head_dim {
-            format!(
-                "#define HD2 {hd2}
-#define NROT2 {nr2}
-{src}"
-            )
-        } else {
-            src
-        };
+    /// NVRTC-compiles `defines` + common.cuh + `body`; PTX is cached on disk by content hash.
+    pub(super) fn compile_module(&self, defines: &str, body: &str) -> Result<Arc<CudaModule>> {
+        let src = format!("{defines}\n{COMMON}\n{body}");
         let key = hash(&format!("{}{src}", self.arch));
         let path = cache_dir().join(format!("{key:016x}.ptx"));
         let ptx = match std::fs::read_to_string(&path) {
@@ -47,13 +19,39 @@ impl CudaModel {
                 ptx
             }
         };
-        let module = self.ctx.load_module(ptx)?;
+        Ok(self.ctx.load_module(ptx)?)
+    }
+
+    pub(super) fn kernels(&self, nt: usize) -> Result<Rc<Kernels>> {
+        if let Some(k) = self.kernels.borrow().get(&nt) {
+            return Ok(k.clone());
+        }
+        let c = &self.cfg;
+        let mut ks = self.cfg_ks();
+        ks.sort();
+        ks.dedup();
+        let mv_list: String = ks.iter().map(|k| format!("MV({k}) ")).collect();
+        let mmv_list: String = ks.iter().map(|k| format!("MMV({k}) ")).collect();
+        let mvc_list: String = ks.iter().map(|k| format!("MVC({k}) ")).collect();
+        let mvp_list: String = ks.iter().map(|k| format!("MVP({k}) ")).collect();
+        let extra = &crate::settings::get().defs;
+        let mut defs = format!(
+            "{extra}\n#define NT {nt}\n#define HD {}\n#define NROT {}\n#define GQA {}\n#define MV_LIST {mv_list}\n#define MMV_LIST {mmv_list}\n#define MVC_LIST {mvc_list}\n#define MVP_LIST {mvp_list}\n",
+            c.head_dim,
+            c.n_rot,
+            c.n_head / c.n_head_kv.max(1)
+        );
+        let (hd2, nr2) = c.attn_dims(true);
+        if hd2 != c.head_dim {
+            defs += &format!("#define HD2 {hd2}\n#define NROT2 {nr2}\n");
+        }
+        let module = self.compile_module(&defs, SRC)?;
         let mut matvec = HashMap::new();
         let mut matvecv = HashMap::new();
         let mut occ = HashMap::new();
         let mut prep = HashMap::new();
         let mut mmv = HashMap::new();
-        let verbose = std::env::var("VERBOSE").is_ok();
+        let verbose = crate::settings::get().verbose;
         for &k in &ks {
             let smem = Self::mv_smem(nt, k);
             if smem <= 96 * 1024 {

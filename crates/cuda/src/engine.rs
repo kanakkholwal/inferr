@@ -80,10 +80,7 @@ impl Engine {
                 chain: true,
             })?;
         }
-        let mb: usize = std::env::var("INFERR_CACHE_MB")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(256);
+        let mb = crate::settings::get().cache_mb;
         Ok(Engine {
             m,
             ctx: vec![],

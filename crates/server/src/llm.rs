@@ -1,28 +1,21 @@
+use crate::chat::{ChatBackend, ChatRequest, Event};
 use anyhow::Result;
 use inferr_cuda::cuda::CudaModel;
 use inferr_cuda::engine::{Engine, GenParams};
 use inferr_cuda::{gguf::Gguf, tokenizer::Tokenizer};
-use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedSender;
+use serde_json::json;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-pub enum Event {
-    Text(String),
-    Done(Value),
-    Error(String),
-}
-
-pub struct ChatJob {
-    pub msgs: Vec<(String, String)>,
-    pub params: GenParams,
-    pub thinking: bool,
-    pub tx: UnboundedSender<Event>,
+struct Job {
+    req: ChatRequest,
+    tx: UnboundedSender<Event>,
 }
 
 /// The native CUDA model on its own thread: CUDA graphs and the engine's caches are not
 /// `Send`, and one GPU stream serves requests one at a time anyway.
 pub struct Llm {
     pub id: String,
-    jobs: std::sync::mpsc::Sender<ChatJob>,
+    jobs: std::sync::mpsc::Sender<Job>,
 }
 
 impl Llm {
@@ -32,7 +25,7 @@ impl Llm {
             .and_then(|s| s.to_str())
             .unwrap_or("model")
             .to_string();
-        let (jobs, rx) = std::sync::mpsc::channel::<ChatJob>();
+        let (jobs, rx) = std::sync::mpsc::channel::<Job>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
         let path = path.to_string();
         std::thread::spawn(move || {
@@ -60,21 +53,42 @@ impl Llm {
         ready_rx.recv()??;
         Ok(Self { id, jobs })
     }
+}
 
-    pub fn submit(&self, job: ChatJob) -> Result<()> {
+impl ChatBackend for Llm {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> &str {
+        "native-cuda"
+    }
+
+    fn start(&self, req: ChatRequest) -> Result<UnboundedReceiver<Event>> {
+        let (tx, rx) = unbounded_channel();
         self.jobs
-            .send(job)
-            .map_err(|_| anyhow::anyhow!("LLM worker stopped"))
+            .send(Job { req, tx })
+            .map_err(|_| anyhow::anyhow!("LLM worker stopped"))?;
+        Ok(rx)
     }
 }
 
-fn run(e: &mut Engine, tok: &Tokenizer, job: &ChatJob) -> Result<()> {
-    let ids = tok.encode(&e.chat_prompt(&job.msgs, job.thinking));
-    let mut p = job.params.clone();
+fn run(e: &mut Engine, tok: &Tokenizer, job: &Job) -> Result<()> {
+    let (msgs, cp) = (&job.req.messages, &job.req.params);
+    let ids = tok.encode(&e.chat_prompt(msgs, cp.thinking));
+    let mut p = GenParams {
+        max_tokens: cp.max_tokens,
+        temperature: cp.temperature,
+        top_p: cp.top_p,
+        top_k: cp.top_k,
+        spec: cp.speculative,
+        seed: cp.seed,
+        cache_points: vec![],
+    };
     // the system message is shared across conversations: give it its own cache snapshot
-    if job.msgs.len() > 1 && job.msgs[0].0 == "system" {
+    if msgs.len() > 1 && msgs[0].0 == "system" {
         p.cache_points
-            .push(tok.encode(&e.chat_head(&job.msgs[..1], job.thinking)).len());
+            .push(tok.encode(&e.chat_head(&msgs[..1], cp.thinking)).len());
     }
     let mut pending: Vec<u8> = vec![];
     let st = e.generate(&ids, &p, |t| {

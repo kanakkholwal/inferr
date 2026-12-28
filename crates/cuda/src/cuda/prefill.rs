@@ -136,16 +136,13 @@ impl CudaModel {
             let ple_rb = self.ple_map.as_ref().map_or(0, |m| m.2);
             let (free, _) = self.ctx.mem_get_info()?;
             let free = free.saturating_sub(2 * wmax);
-            let np: usize = std::env::var("INFERR_NP")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or_else(|| {
-                    [512usize, 256, 128, 64]
-                        .into_iter()
-                        .find(|&n| n * per_tok + GEMM_RESERVE < free)
-                        .unwrap_or(32)
-                });
-            if std::env::var_os("VERBOSE").is_some() {
+            let np: usize = crate::settings::get().prefill_chunk.unwrap_or_else(|| {
+                [512usize, 256, 128, 64]
+                    .into_iter()
+                    .find(|&n| n * per_tok + GEMM_RESERVE < free)
+                    .unwrap_or(32)
+            });
+            if crate::settings::get().verbose {
                 eprintln!(
                     "prefill chunk {np} tokens ({} KiB/token buffers, {} MiB free)",
                     per_tok >> 10,
@@ -154,8 +151,8 @@ impl CudaModel {
             }
             let (hd2, nr2) = c.attn_dims(true);
             let two = hd2 != c.head_dim;
-            let src = format!(
-                "{}#define HD {}\n#define NROT {}\n#define GQA {}\n{SRC_P}",
+            let defs = format!(
+                "{}#define HD {}\n#define NROT {}\n#define GQA {}\n",
                 if two {
                     format!("#define HD2 {hd2}\n#define NROT2 {nr2}\n")
                 } else {
@@ -165,24 +162,7 @@ impl CudaModel {
                 c.n_rot,
                 c.n_head / c.n_head_kv.max(1)
             );
-            let key = hash(&format!("{}{src}", self.arch));
-            let path = cache_dir().join(format!("{key:016x}.ptx"));
-            let ptx = match std::fs::read_to_string(&path) {
-                Ok(s) => cudarc::nvrtc::Ptx::from_src(s),
-                Err(_) => {
-                    let ptx = compile_ptx_with_opts(
-                        src,
-                        CompileOptions {
-                            arch: Some(self.arch),
-                            ..Default::default()
-                        },
-                    )
-                    .context("nvrtc prefill")?;
-                    cache_store(&path, &ptx.to_src());
-                    ptx
-                }
-            };
-            let module = self.ctx.load_module(ptx)?;
+            let module = self.compile_module(&defs, SRC_P)?;
             let mut f = HashMap::new();
             for n in [
                 "deq_f16",
@@ -232,13 +212,13 @@ impl CudaModel {
                 scratch: h(wmax)?,
                 tmp16: h(np * rmax)?,
                 // fp16 accumulation runs at 2x the fp32-accumulate rate on GeForce tensor cores (llama.cpp's default too)
-                f16acc: std::env::var_os("INFERR_GEMM_F32").is_none(),
+                f16acc: !crate::settings::get().gemm_f32,
                 xh: h(np * kmax)?,
                 xq8: st.alloc_zeros::<u8>(np * kmax)?,
                 xd8: z(np * kmax / 32)?,
                 xs8: z(np * kmax / 32)?,
                 y32: z(np * c.q_dim().max(c.gdn_v_dim()).max(e))?,
-                mmq: std::env::var_os("INFERR_MMQ").is_some(),
+                mmq: crate::settings::get().mmq,
                 x: [z(np * e)?, z(np * e)?],
                 fbuf: z(np * e)?,
                 obuf: z(np * e)?,
@@ -361,7 +341,7 @@ impl CudaModel {
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let k = if std::env::var_os("INFERR_MMQ1").is_some() {
+            let k = if crate::settings::get().mmq1 {
                 "mmq"
             } else {
                 "mmq2"
@@ -491,7 +471,6 @@ impl CudaModel {
             launch!(self, &p.f["embed_n"], cfg, "embed"; &self.emb.mat, &tok, &x, &sc)?;
         }
         let opt = |o: &Option<CudaSlice<f32>>| o.as_ref().map_or(0, |v| self.p(v));
-        let ni = n as i32;
         let npl = c.n_pl;
         if let (Some(plp), Some(pln)) = (&self.pl_proj, &self.pl_norm) {
             self.prep_plain(p, self.p(&p.x[0]), e, n)?;
@@ -537,273 +516,11 @@ impl CudaModel {
             cur ^= 1;
             self.prep(p, pro, e, n)?;
             match &l.mixer {
-                Mixer::Conv {
-                    in_proj,
-                    out_proj,
-                    w,
-                    ring,
-                } => {
-                    self.gemm(p, in_proj, n, proj, 3 * e)?;
-                    let (cw, rg, y) = (self.p(w), self.p(ring), self.p(&p.y32));
-                    let (ei, li, slots) = (e as i32, c.conv_l as i32, CONV_SLOTS);
-                    let cfg = LaunchConfig {
-                        grid_dim: ((e as u32).div_ceil(256), 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    };
-                    launch!(self, &p.f["shortconv_n"], cfg, "conv"; &proj, &cw, &rg, &y, &pos, &ei, &li, &slots, &ni)?;
-                    self.prep_plain(p, y, e, n)?;
-                    self.gemm(p, out_proj, n, self.p(&p.obuf), e)?;
-                }
-                Mixer::Gdn {
-                    wqkv,
-                    wz,
-                    walpha,
-                    wbeta,
-                    wout,
-                    conv_w,
-                    ring,
-                    dt,
-                    ssm_a,
-                    norm,
-                    state,
-                    log_k,
-                    log_d,
-                    log_g,
-                } => {
-                    let (cd, vd, nv) = (c.gdn_conv_dim(), c.gdn_v_dim(), c.gdn_vheads);
-                    let stride = cd + vd + 2 * nv;
-                    self.gemm(p, wqkv, n, proj, stride)?;
-                    self.gemm(p, wz, n, proj + (cd * 4) as u64, stride)?;
-                    self.gemm(p, walpha, n, proj + ((cd + vd) * 4) as u64, stride)?;
-                    self.gemm(p, wbeta, n, proj + ((cd + vd + nv) * 4) as u64, stride)?;
-                    let (cw, rg, gc) = (self.p(conv_w), self.p(ring), self.p(&p.gconv));
-                    let (st_i, cd_i, l_i, slots) =
-                        (stride as i32, cd as i32, c.gdn_conv as i32, CONV_SLOTS);
-                    let cfg = LaunchConfig {
-                        grid_dim: ((cd as u32).div_ceil(256), 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    };
-                    launch!(self, &p.f["gdn_conv_n"], cfg, "gdn_conv"; &proj, &st_i, &cw, &rg, &gc, &pos, &cd_i, &l_i, &slots, &ni)?;
-                    let gp = GdnN {
-                        conv: gc,
-                        proj,
-                        stride: stride as i32,
-                        a_off: (cd + vd) as i32,
-                        b_off: (cd + vd + nv) as i32,
-                        dt: self.p(dt),
-                        ssm_a: self.p(ssm_a),
-                        state: self.p(state),
-                        out: self.p(&p.gout),
-                        commit: self.ctl_p(CTL_COMMIT),
-                        phase: self.p(&self.phase),
-                        log_k: self.p(log_k),
-                        log_d: self.p(log_d),
-                        log_g: self.p(log_g),
-                        nk: c.gdn_kheads as i32,
-                        nv: nv as i32,
-                        eps,
-                        ntmax: NT_MAX as i32,
-                        n: ni,
-                    };
-                    let (qk, gbp) = (self.p(&p.gqk), self.p(&p.ggb));
-                    let (a_off, b_off, nk_i, nv_i) = (
-                        (cd + vd) as i32,
-                        (cd + vd + nv) as i32,
-                        c.gdn_kheads as i32,
-                        nv as i32,
-                    );
-                    let (dtp, sap) = (self.p(dt), self.p(ssm_a));
-                    let cfg = LaunchConfig {
-                        grid_dim: (n as u32, ((2 * c.gdn_kheads) as u32).div_ceil(4), 1),
-                        block_dim: (128, 1, 1),
-                        shared_mem_bytes: 0,
-                    };
-                    launch!(self, &p.f["gdn_prep_n"], cfg, "gdn_prep"; &gc, &proj, &st_i, &a_off, &b_off, &dtp, &sap, &qk, &gbp, &nk_i, &nv_i, &eps, &ni)?;
-                    let cfg = LaunchConfig {
-                        grid_dim: (nv as u32, (c.gdn_state / 8) as u32, 1),
-                        block_dim: (128, 1, 1),
-                        shared_mem_bytes: 0,
-                    };
-                    launch!(self, &p.f["gdn_rec_n"], cfg, "gdn_rec"; &gp, &qk, &gbp)?;
-                    let (go, nw, y, z_off, nv_i) = (
-                        self.p(&p.gout),
-                        self.p(norm),
-                        self.p(&p.y32),
-                        cd as i32,
-                        nv as i32,
-                    );
-                    let cfg = LaunchConfig {
-                        grid_dim: (nv as u32, n as u32, 1),
-                        block_dim: (128, 1, 1),
-                        shared_mem_bytes: 0,
-                    };
-                    launch!(self, &p.f["gdn_norm_n"], cfg, "gdn_norm"; &go, &proj, &st_i, &z_off, &nw, &y, &nv_i, &eps)?;
-                    self.prep_plain(p, y, vd, n)?;
-                    self.gemm(p, wout, n, self.p(&p.obuf), e)?;
-                }
-                Mixer::Attn {
-                    wq,
-                    wk,
-                    wv,
-                    wg,
-                    wo,
-                    qn,
-                    kn: knorm,
-                    src,
-                    swa,
-                    ..
-                } => {
-                    let kv = self.kv_of(*src)?;
-                    let (kc, vc, cap) = (&kv.kc, &kv.vc, kv.cap);
-                    let (hd, _) = c.attn_dims(*swa);
-                    let (qd, kvd) = (c.n_head * hd, c.n_head_kv * hd);
-                    let qw = if c.gate_in_q { 2 * qd } else { qd };
-                    let own = wk.is_some();
-                    let stride = qw
-                        + if own { 2 * kvd } else { 0 }
-                        + if wg.is_some() { c.n_head } else { 0 };
-                    self.gemm(p, wq, n, proj, stride)?;
-                    if let (Some(wk), Some(wv)) = (wk, wv) {
-                        self.gemm(p, wk, n, proj + (qw * 4) as u64, stride)?;
-                        self.gemm(p, wv, n, proj + ((qw + kvd) * 4) as u64, stride)?;
-                    }
-                    if let Some(wg) = wg {
-                        self.gemm(p, wg, n, proj + ((qw + 2 * kvd) * 4) as u64, stride)?;
-                    }
-                    let q_hs = if c.gate_in_q {
-                        2 * hd as i32
-                    } else {
-                        hd as i32
-                    };
-                    let alt = hd != c.head_dim;
-                    let kvp = KvP {
-                        qkv: proj,
-                        stride: stride as i32,
-                        q_hs,
-                        k_off: qw as i32,
-                        v_off: (qw + kvd) as i32,
-                        qn: self.p(qn),
-                        kn: knorm.as_ref().map_or(0, |k| self.p(k)),
-                        inv_freq: if *swa {
-                            self.p(&self.inv_freq_swa)
-                        } else {
-                            self.p(&self.inv_freq_full)
-                        },
-                        kc: self.p(kc),
-                        vc: self.p(vc),
-                        cap,
-                        pos,
-                        eps,
-                        q_out: self.p(&p.qbuf),
-                        nh: c.n_head as i32,
-                        nkv: c.n_head_kv as i32,
-                        v_norm: c.v_norm as i32,
-                        kv_write: own as i32,
-                    };
-                    let heads = c.n_head + if own { c.n_head_kv } else { 0 };
-                    let cfg = LaunchConfig {
-                        grid_dim: (n as u32, (heads as u32).div_ceil(4), 1),
-                        block_dim: (128, 1, 1),
-                        shared_mem_bytes: 0,
-                    };
-                    launch!(self, &p.f[if alt { "kv_rope_n2" } else { "kv_rope_n" }], cfg, "kv_rope"; &kvp)?;
-                    let an = AttnN {
-                        q: self.p(&p.qbuf),
-                        qkv: proj,
-                        stride: stride as i32,
-                        q_hs,
-                        gate_off: (qw + 2 * kvd) as i32,
-                        gate_elem: if c.gate_in_q {
-                            1
-                        } else if wg.is_some() {
-                            0
-                        } else {
-                            -1
-                        },
-                        kc: self.p(kc),
-                        vc: self.p(vc),
-                        cap,
-                        window: if *swa { c.n_swa as i32 } else { 0 },
-                        pos,
-                        out: self.p(&p.y32),
-                        nh: c.n_head as i32,
-                        nkv: c.n_head_kv as i32,
-                        n: ni,
-                        scale: c.attn_scale,
-                    };
-                    let cfg = LaunchConfig {
-                        grid_dim: (c.n_head_kv as u32, (n as u32).div_ceil(TQ), 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: p.attn_smem,
-                    };
-                    launch!(self, &p.f[if alt { "attn_n2" } else { "attn_n" }], cfg, "attn"; &an)?;
-                    self.prep_plain(p, self.p(&p.y32), qd, n)?;
-                    self.gemm(p, wo, n, self.p(&p.obuf), e)?;
-                }
+                Mixer::Conv { .. } => self.chunk_conv(p, n, l, proj, pos)?,
+                Mixer::Gdn { .. } => self.chunk_gdn(p, n, l, proj, pos)?,
+                Mixer::Attn { .. } => self.chunk_attn(p, n, l, proj, pos)?,
             }
-            let (pw, nw) = match &l.ffn_norm {
-                Some(fnorm) => (self.p(&l.post_attn_norm), self.p(fnorm)),
-                None => (0, self.p(&l.post_attn_norm)),
-            };
-            let pro = Pro {
-                mode: 1,
-                xres: self.p(&p.x[cur]),
-                f: self.p(&p.obuf),
-                pw,
-                nw,
-                xout: self.p(&p.x[cur ^ 1]),
-                eps,
-                ..Default::default()
-            };
-            cur ^= 1;
-            self.prep(p, pro, e, n)?;
-            let (go, uo) = (self.p(&p.gate_o), self.p(&p.up_o));
-            self.gemm(p, &l.gate, n, go, c.n_ff)?;
-            self.gemm(p, &l.up, n, uo, c.n_ff)?;
-            let cnt = (n * c.n_ff) as i64;
-            let cfg = LaunchConfig {
-                grid_dim: (((n * c.n_ff) as u32).div_ceil(256), 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let act = if c.gelu { 2i32 } else { 1i32 };
-            launch!(self, &p.f["silu_mul"], cfg, "silu"; &go, &uo, &cnt, &act)?;
-            self.prep_plain(p, go, c.n_ff, n)?;
-            self.gemm(p, &l.down, n, self.p(&p.fbuf), e)?;
-            if let Some((pg, pj, _)) = &l.ple {
-                // x2 = x1 + norm(ffn) (raw, no pre-norm), pe = gelu(gate . x2) * inp_pl[il], pe2 = proj . pe
-                let pro = Pro {
-                    mode: 1,
-                    xres: self.p(&p.x[cur]),
-                    f: self.p(&p.fbuf),
-                    pw: opt(&l.post_ffn_norm),
-                    nw: 0,
-                    xout: self.p(&p.x[cur ^ 1]),
-                    eps,
-                    ..Default::default()
-                };
-                cur ^= 1;
-                self.prep(p, pro, e, n)?;
-                // input is the raw residual stream (no pre-norm), too large for fp16 accumulation
-                self.gemm_acc(p, pg, n, self.p(&p.pebuf), npl, false)?;
-                let (pe, ip, il_i, nl, np_i) = (
-                    self.p(&p.pebuf),
-                    self.p(&p.inp_pl),
-                    il as i32,
-                    c.n_layer as i32,
-                    npl as i32,
-                );
-                let cfg = LaunchConfig {
-                    grid_dim: (((n * npl) as u32).div_ceil(256), 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                };
-                launch!(self, &p.f["gelu_mul_pl"], cfg, "ple_gate"; &pe, &ip, &il_i, &nl, &np_i, &ni)?;
-                self.prep_plain(p, pe, npl, n)?;
-                self.gemm(p, pj, n, self.p(&p.pe2buf), e)?;
-            }
+            cur = self.chunk_ffn(p, n, il, l, cur)?;
         }
         // GDN state is committed directly; nothing pending for the next step
         let (cm, zero) = (self.ctl_p(CTL_COMMIT), 0i32);
@@ -813,6 +530,317 @@ impl CudaModel {
             shared_mem_bytes: 0,
         };
         launch!(self, &p.f["set_int"], cfg, "commit0"; &cm, &zero)
+    }
+
+    /// FFN over a chunk and, for Gemma 4, the per-layer embedding block. Returns the new
+    /// residual buffer index.
+    fn chunk_ffn(
+        &self,
+        p: &Prefill,
+        n: usize,
+        il: usize,
+        l: &Layer,
+        mut cur: usize,
+    ) -> Result<usize> {
+        let c = &self.cfg;
+        let (e, eps, npl, ni) = (c.n_embd, c.eps, c.n_pl, n as i32);
+        let opt = |o: &Option<CudaSlice<f32>>| o.as_ref().map_or(0, |v| self.p(v));
+        let (pw, nw) = match &l.ffn_norm {
+            Some(fnorm) => (self.p(&l.post_attn_norm), self.p(fnorm)),
+            None => (0, self.p(&l.post_attn_norm)),
+        };
+        let pro = Pro {
+            mode: 1,
+            xres: self.p(&p.x[cur]),
+            f: self.p(&p.obuf),
+            pw,
+            nw,
+            xout: self.p(&p.x[cur ^ 1]),
+            eps,
+            ..Default::default()
+        };
+        cur ^= 1;
+        self.prep(p, pro, e, n)?;
+        let (go, uo) = (self.p(&p.gate_o), self.p(&p.up_o));
+        self.gemm(p, &l.gate, n, go, c.n_ff)?;
+        self.gemm(p, &l.up, n, uo, c.n_ff)?;
+        let cnt = (n * c.n_ff) as i64;
+        let cfg = LaunchConfig {
+            grid_dim: (((n * c.n_ff) as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let act = if c.gelu { 2i32 } else { 1i32 };
+        launch!(self, &p.f["silu_mul"], cfg, "silu"; &go, &uo, &cnt, &act)?;
+        self.prep_plain(p, go, c.n_ff, n)?;
+        self.gemm(p, &l.down, n, self.p(&p.fbuf), e)?;
+        if let Some((pg, pj, _)) = &l.ple {
+            // x2 = x1 + norm(ffn) (raw, no pre-norm), pe = gelu(gate . x2) * inp_pl[il], pe2 = proj . pe
+            let pro = Pro {
+                mode: 1,
+                xres: self.p(&p.x[cur]),
+                f: self.p(&p.fbuf),
+                pw: opt(&l.post_ffn_norm),
+                nw: 0,
+                xout: self.p(&p.x[cur ^ 1]),
+                eps,
+                ..Default::default()
+            };
+            cur ^= 1;
+            self.prep(p, pro, e, n)?;
+            // input is the raw residual stream (no pre-norm), too large for fp16 accumulation
+            self.gemm_acc(p, pg, n, self.p(&p.pebuf), npl, false)?;
+            let (pe, ip, il_i, nl, np_i) = (
+                self.p(&p.pebuf),
+                self.p(&p.inp_pl),
+                il as i32,
+                c.n_layer as i32,
+                npl as i32,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (((n * npl) as u32).div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            launch!(self, &p.f["gelu_mul_pl"], cfg, "ple_gate"; &pe, &ip, &il_i, &nl, &np_i, &ni)?;
+            self.prep_plain(p, pe, npl, n)?;
+            self.gemm(p, pj, n, self.p(&p.pe2buf), e)?;
+        }
+        Ok(cur)
+    }
+
+    /// Short-conv mixer over a chunk: GEMM in_proj, causal conv, GEMM out_proj.
+    fn chunk_conv(&self, p: &Prefill, n: usize, l: &Layer, proj: u64, pos: u64) -> Result<()> {
+        let c = &self.cfg;
+        let e = self.cfg.n_embd;
+        let ni = n as i32;
+        let Mixer::Conv {
+            in_proj,
+            out_proj,
+            w,
+            ring,
+        } = &l.mixer
+        else {
+            unreachable!()
+        };
+        self.gemm(p, in_proj, n, proj, 3 * e)?;
+        let (cw, rg, y) = (self.p(w), self.p(ring), self.p(&p.y32));
+        let (ei, li, slots) = (e as i32, c.conv_l as i32, CONV_SLOTS);
+        let cfg = LaunchConfig {
+            grid_dim: ((e as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        launch!(self, &p.f["shortconv_n"], cfg, "conv"; &proj, &cw, &rg, &y, &pos, &ei, &li, &slots, &ni)?;
+        self.prep_plain(p, y, e, n)?;
+        self.gemm(p, out_proj, n, self.p(&p.obuf), e)?;
+        Ok(())
+    }
+
+    /// Gated DeltaNet mixer over a chunk; commits the recurrent state directly.
+    fn chunk_gdn(&self, p: &Prefill, n: usize, l: &Layer, proj: u64, pos: u64) -> Result<()> {
+        let c = &self.cfg;
+        let e = self.cfg.n_embd;
+        let eps = self.cfg.eps;
+        let ni = n as i32;
+        let Mixer::Gdn {
+            wqkv,
+            wz,
+            walpha,
+            wbeta,
+            wout,
+            conv_w,
+            ring,
+            dt,
+            ssm_a,
+            norm,
+            state,
+            log_k,
+            log_d,
+            log_g,
+        } = &l.mixer
+        else {
+            unreachable!()
+        };
+        let (cd, vd, nv) = (c.gdn_conv_dim(), c.gdn_v_dim(), c.gdn_vheads);
+        let stride = cd + vd + 2 * nv;
+        self.gemm(p, wqkv, n, proj, stride)?;
+        self.gemm(p, wz, n, proj + (cd * 4) as u64, stride)?;
+        self.gemm(p, walpha, n, proj + ((cd + vd) * 4) as u64, stride)?;
+        self.gemm(p, wbeta, n, proj + ((cd + vd + nv) * 4) as u64, stride)?;
+        let (cw, rg, gc) = (self.p(conv_w), self.p(ring), self.p(&p.gconv));
+        let (st_i, cd_i, l_i, slots) = (stride as i32, cd as i32, c.gdn_conv as i32, CONV_SLOTS);
+        let cfg = LaunchConfig {
+            grid_dim: ((cd as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        launch!(self, &p.f["gdn_conv_n"], cfg, "gdn_conv"; &proj, &st_i, &cw, &rg, &gc, &pos, &cd_i, &l_i, &slots, &ni)?;
+        let gp = GdnN {
+            conv: gc,
+            proj,
+            stride: stride as i32,
+            a_off: (cd + vd) as i32,
+            b_off: (cd + vd + nv) as i32,
+            dt: self.p(dt),
+            ssm_a: self.p(ssm_a),
+            state: self.p(state),
+            out: self.p(&p.gout),
+            commit: self.ctl_p(CTL_COMMIT),
+            phase: self.p(&self.phase),
+            log_k: self.p(log_k),
+            log_d: self.p(log_d),
+            log_g: self.p(log_g),
+            nk: c.gdn_kheads as i32,
+            nv: nv as i32,
+            eps,
+            ntmax: NT_MAX as i32,
+            n: ni,
+        };
+        let (qk, gbp) = (self.p(&p.gqk), self.p(&p.ggb));
+        let (a_off, b_off, nk_i, nv_i) = (
+            (cd + vd) as i32,
+            (cd + vd + nv) as i32,
+            c.gdn_kheads as i32,
+            nv as i32,
+        );
+        let (dtp, sap) = (self.p(dt), self.p(ssm_a));
+        let cfg = LaunchConfig {
+            grid_dim: (n as u32, ((2 * c.gdn_kheads) as u32).div_ceil(4), 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        launch!(self, &p.f["gdn_prep_n"], cfg, "gdn_prep"; &gc, &proj, &st_i, &a_off, &b_off, &dtp, &sap, &qk, &gbp, &nk_i, &nv_i, &eps, &ni)?;
+        let cfg = LaunchConfig {
+            grid_dim: (nv as u32, (c.gdn_state / 8) as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        launch!(self, &p.f["gdn_rec_n"], cfg, "gdn_rec"; &gp, &qk, &gbp)?;
+        let (go, nw, y, z_off, nv_i) = (
+            self.p(&p.gout),
+            self.p(norm),
+            self.p(&p.y32),
+            cd as i32,
+            nv as i32,
+        );
+        let cfg = LaunchConfig {
+            grid_dim: (nv as u32, n as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        launch!(self, &p.f["gdn_norm_n"], cfg, "gdn_norm"; &go, &proj, &st_i, &z_off, &nw, &y, &nv_i, &eps)?;
+        self.prep_plain(p, y, vd, n)?;
+        self.gemm(p, wout, n, self.p(&p.obuf), e)?;
+        Ok(())
+    }
+
+    /// Attention mixer over a chunk: GEMM qkv, rope + KV write, causal attention, o_proj.
+    fn chunk_attn(&self, p: &Prefill, n: usize, l: &Layer, proj: u64, pos: u64) -> Result<()> {
+        let c = &self.cfg;
+        let e = self.cfg.n_embd;
+        let eps = self.cfg.eps;
+        let ni = n as i32;
+        let Mixer::Attn {
+            wq,
+            wk,
+            wv,
+            wg,
+            wo,
+            qn,
+            kn: knorm,
+            src,
+            swa,
+            ..
+        } = &l.mixer
+        else {
+            unreachable!()
+        };
+        let kv = self.kv_of(*src)?;
+        let (kc, vc, cap) = (&kv.kc, &kv.vc, kv.cap);
+        let (hd, _) = c.attn_dims(*swa);
+        let (qd, kvd) = (c.n_head * hd, c.n_head_kv * hd);
+        let qw = if c.gate_in_q { 2 * qd } else { qd };
+        let own = wk.is_some();
+        let stride = qw + if own { 2 * kvd } else { 0 } + if wg.is_some() { c.n_head } else { 0 };
+        self.gemm(p, wq, n, proj, stride)?;
+        if let (Some(wk), Some(wv)) = (wk, wv) {
+            self.gemm(p, wk, n, proj + (qw * 4) as u64, stride)?;
+            self.gemm(p, wv, n, proj + ((qw + kvd) * 4) as u64, stride)?;
+        }
+        if let Some(wg) = wg {
+            self.gemm(p, wg, n, proj + ((qw + 2 * kvd) * 4) as u64, stride)?;
+        }
+        let q_hs = if c.gate_in_q {
+            2 * hd as i32
+        } else {
+            hd as i32
+        };
+        let alt = hd != c.head_dim;
+        let kvp = KvP {
+            qkv: proj,
+            stride: stride as i32,
+            q_hs,
+            k_off: qw as i32,
+            v_off: (qw + kvd) as i32,
+            qn: self.p(qn),
+            kn: knorm.as_ref().map_or(0, |k| self.p(k)),
+            inv_freq: if *swa {
+                self.p(&self.inv_freq_swa)
+            } else {
+                self.p(&self.inv_freq_full)
+            },
+            kc: self.p(kc),
+            vc: self.p(vc),
+            cap,
+            pos,
+            eps,
+            q_out: self.p(&p.qbuf),
+            nh: c.n_head as i32,
+            nkv: c.n_head_kv as i32,
+            v_norm: c.v_norm as i32,
+            kv_write: own as i32,
+        };
+        let heads = c.n_head + if own { c.n_head_kv } else { 0 };
+        let cfg = LaunchConfig {
+            grid_dim: (n as u32, (heads as u32).div_ceil(4), 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        launch!(self, &p.f[if alt { "kv_rope_n2" } else { "kv_rope_n" }], cfg, "kv_rope"; &kvp)?;
+        let an = AttnN {
+            q: self.p(&p.qbuf),
+            qkv: proj,
+            stride: stride as i32,
+            q_hs,
+            gate_off: (qw + 2 * kvd) as i32,
+            gate_elem: if c.gate_in_q {
+                1
+            } else if wg.is_some() {
+                0
+            } else {
+                -1
+            },
+            kc: self.p(kc),
+            vc: self.p(vc),
+            cap,
+            window: if *swa { c.n_swa as i32 } else { 0 },
+            pos,
+            out: self.p(&p.y32),
+            nh: c.n_head as i32,
+            nkv: c.n_head_kv as i32,
+            n: ni,
+            scale: c.attn_scale,
+        };
+        let cfg = LaunchConfig {
+            grid_dim: (c.n_head_kv as u32, (n as u32).div_ceil(TQ), 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: p.attn_smem,
+        };
+        launch!(self, &p.f[if alt { "attn_n2" } else { "attn_n" }], cfg, "attn"; &an)?;
+        self.prep_plain(p, self.p(&p.y32), qd, n)?;
+        self.gemm(p, wo, n, self.p(&p.obuf), e)?;
+        Ok(())
     }
 
     /// Prompt ingestion: GEMM chunks for the bulk, decode graphs for the last <= 16 tokens.
@@ -896,9 +924,17 @@ impl CudaModel {
 
     /// GEMM prefill only wins with chunks of 64+ tokens; below that graphs are faster
     /// (Gemma 4 at 32-token chunks: 190 vs 316 tok/s).
+    /// Enables or disables GEMM prefill at runtime (graphs are used when disabled).
+    pub fn set_gemm(&self, on: bool) {
+        self.gemm.set(on);
+    }
+
     pub fn gemm_viable(&self) -> bool {
-        if std::env::var_os("INFERR_NO_GEMM").is_some() {
+        if !self.gemm.get() {
             return false;
+        }
+        if crate::settings::get().force_gemm {
+            return true;
         }
         if self.pf.borrow().is_some() {
             return true;
@@ -906,7 +942,7 @@ impl CudaModel {
         let (per_tok, wmax) = self.prefill_need();
         let need = 2 * wmax + 64 * per_tok + GEMM_RESERVE;
         let free = self.ctx.mem_get_info().map(|m| m.0).unwrap_or(0);
-        if std::env::var_os("VERBOSE").is_some() {
+        if crate::settings::get().verbose {
             eprintln!(
                 "gemm prefill: {} MiB free, {} MiB needed",
                 free >> 20,

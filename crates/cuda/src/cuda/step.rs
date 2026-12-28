@@ -283,339 +283,11 @@ impl CudaModel {
             };
             cur ^= 1;
             match &l.mixer {
-                Mixer::Conv {
-                    in_proj,
-                    out_proj,
-                    w,
-                    ring,
-                } => {
-                    self.matvec(
-                        &kn,
-                        pro,
-                        &[self.seg(in_proj, proj, 3 * e)],
-                        e,
-                        false,
-                        "in_proj",
-                    )?;
-                    let (cw, rg, y) = (self.p(w), self.p(ring), self.p(&self.ybuf));
-                    let (ei, li, slots) = (e as i32, c.conv_l as i32, CONV_SLOTS);
-                    let cfg = LaunchConfig {
-                        grid_dim: ((e as u32).div_ceil(256), 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    };
-                    let cp = ConvP {
-                        bcx: proj,
-                        w: cw,
-                        ring: rg,
-                        y,
-                        pos,
-                        e: ei,
-                        l: li,
-                        slots,
-                    };
-                    self.op(&kn.conv, cfg, "conv", OP_CONV, 0, cp)?;
-                    let pro = Pro {
-                        mode: 0,
-                        input: y,
-                        ..Default::default()
-                    };
-                    self.matvec(
-                        &kn,
-                        pro,
-                        &[self.seg(out_proj, self.p(&self.obuf), e)],
-                        e,
-                        false,
-                        "out_proj",
-                    )?;
-                }
-                Mixer::Gdn {
-                    wqkv,
-                    wz,
-                    walpha,
-                    wbeta,
-                    wout,
-                    conv_w,
-                    ring,
-                    dt,
-                    ssm_a,
-                    norm,
-                    state,
-                    log_k,
-                    log_d,
-                    log_g,
-                } => {
-                    let (cd, vd, nv) = (c.gdn_conv_dim(), c.gdn_v_dim(), c.gdn_vheads);
-                    let stride = cd + vd + 2 * nv;
-                    let segs = [
-                        self.seg(wqkv, proj, stride),
-                        self.seg(wz, proj + (cd * 4) as u64, stride),
-                        self.seg(walpha, proj + ((cd + vd) * 4) as u64, stride),
-                        self.seg(wbeta, proj + ((cd + vd + nv) * 4) as u64, stride),
-                    ];
-                    self.matvec(&kn, pro, &segs, e, false, "gdn_proj")?;
-                    let (cw, rg, gc) = (self.p(conv_w), self.p(ring), self.p(&self.gconv));
-                    let (st_i, cd_i, l_i, slots) =
-                        (stride as i32, cd as i32, c.gdn_conv as i32, CONV_SLOTS);
-                    let cfg = LaunchConfig {
-                        grid_dim: ((cd as u32).div_ceil(256), 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    };
-                    let gcp = GConvP {
-                        proj,
-                        stride: st_i,
-                        w: cw,
-                        ring: rg,
-                        y: gc,
-                        pos,
-                        c: cd_i,
-                        l: l_i,
-                        slots,
-                    };
-                    self.op(&kn.gdn_conv, cfg, "gdn_conv", OP_GCONV, 0, gcp)?;
-                    let gp = GdnP {
-                        conv: gc,
-                        proj,
-                        stride: stride as i32,
-                        a_off: (cd + vd) as i32,
-                        b_off: (cd + vd + nv) as i32,
-                        dt: self.p(dt),
-                        ssm_a: self.p(ssm_a),
-                        state: self.p(state),
-                        out: self.p(&self.gout),
-                        log_k: self.p(log_k),
-                        log_d: self.p(log_d),
-                        log_g: self.p(log_g),
-                        commit: self.ctl_p(CTL_COMMIT),
-                        phase: self.p(&self.phase),
-                        nk: c.gdn_kheads as i32,
-                        nv: nv as i32,
-                        eps,
-                        ntmax: NT_MAX as i32,
-                    };
-                    let cfg = LaunchConfig {
-                        grid_dim: (nv as u32, (c.gdn_state / 4) as u32, 1),
-                        block_dim: (128, 1, 1),
-                        shared_mem_bytes: 0,
-                    };
-                    // megakernel blocks have 8 warps = 8 columns, so 16 virtual blocks per head
-                    self.op(
-                        &kn.gdn_rec,
-                        cfg,
-                        "gdn_rec",
-                        OP_GREC,
-                        (nv * c.gdn_state / 8) as i32,
-                        gp,
-                    )?;
-                    let (go, nw, y, z_off, nv_i) = (
-                        self.p(&self.gout),
-                        self.p(norm),
-                        self.p(&self.ybuf),
-                        cd as i32,
-                        nv as i32,
-                    );
-                    let cfg = LaunchConfig {
-                        grid_dim: (nv as u32, nt as u32, 1),
-                        block_dim: (128, 1, 1),
-                        shared_mem_bytes: 0,
-                    };
-                    let gn = GNormP {
-                        o: go,
-                        proj,
-                        stride: st_i,
-                        z_off,
-                        w: nw,
-                        y,
-                        nv: nv_i,
-                        eps,
-                    };
-                    self.op(&kn.gdn_norm, cfg, "gdn_norm", OP_GNORM, nv as i32, gn)?;
-                    let pro = Pro {
-                        mode: 0,
-                        input: y,
-                        ..Default::default()
-                    };
-                    self.matvec(
-                        &kn,
-                        pro,
-                        &[self.seg(wout, self.p(&self.obuf), e)],
-                        vd,
-                        false,
-                        "ssm_out",
-                    )?;
-                }
-                Mixer::Attn {
-                    wq,
-                    wk,
-                    wv,
-                    wg,
-                    wo,
-                    qn,
-                    kn: knorm,
-                    src,
-                    swa,
-                    ..
-                } => {
-                    let skv = self.kv_of(*src)?;
-                    let (kc, vc, cap) = (&skv.kc, &skv.vc, skv.cap);
-                    let (hd, _) = c.attn_dims(*swa);
-                    let (qd, kvd) = (c.n_head * hd, c.n_head_kv * hd);
-                    let qw = if c.gate_in_q { 2 * qd } else { qd };
-                    let own = wk.is_some();
-                    let stride = qw
-                        + if own { 2 * kvd } else { 0 }
-                        + if wg.is_some() { c.n_head } else { 0 };
-                    let mut segs = vec![self.seg(wq, proj, stride)];
-                    if let (Some(wk), Some(wv)) = (wk, wv) {
-                        segs.push(self.seg(wk, proj + (qw * 4) as u64, stride));
-                        segs.push(self.seg(wv, proj + ((qw + kvd) * 4) as u64, stride));
-                    }
-                    if let Some(wg) = wg {
-                        segs.push(self.seg(wg, proj + ((qw + 2 * kvd) * 4) as u64, stride));
-                    }
-                    self.matvec(&kn, pro, &segs, e, false, "qkvg")?;
-                    let a = AttnP {
-                        qkv: proj,
-                        stride: stride as i32,
-                        q_hs: if c.gate_in_q {
-                            2 * hd as i32
-                        } else {
-                            hd as i32
-                        },
-                        k_off: qw as i32,
-                        v_off: (qw + kvd) as i32,
-                        gate_off: (qw + 2 * kvd) as i32,
-                        gate_elem: if c.gate_in_q {
-                            1
-                        } else if wg.is_some() {
-                            0
-                        } else {
-                            -1
-                        },
-                        qn: self.p(qn),
-                        kn: knorm.as_ref().map_or(0, |k| self.p(k)),
-                        inv_freq: if *swa {
-                            self.p(&self.inv_freq_swa)
-                        } else {
-                            self.p(&self.inv_freq_full)
-                        },
-                        kc: self.p(kc),
-                        vc: self.p(vc),
-                        cap,
-                        window: if *swa { c.n_swa as i32 } else { 0 },
-                        pos,
-                        eps,
-                        part: self.p(&self.part),
-                        counter: self.p(&self.counter),
-                        out: self.p(&self.ybuf),
-                        nsplit: NSPLIT,
-                        nh: c.n_head as i32,
-                        nkv: c.n_head_kv as i32,
-                        scale: c.attn_scale,
-                        v_norm: c.v_norm as i32,
-                        kv_ro: (!own) as i32,
-                    };
-                    let f = if hd == c.head_dim {
-                        &kn.attn
-                    } else {
-                        kn.attn2.as_ref().context("attn2 not compiled")?
-                    };
-                    let cfg = LaunchConfig {
-                        grid_dim: (c.n_head_kv as u32, NSPLIT as u32, nt as u32),
-                        block_dim: (128, 1, 1),
-                        shared_mem_bytes: Self::attn_smem(c, nt, hd) as u32,
-                    };
-                    self.op(f, cfg, "attn", OP_ATTN, c.n_head_kv as i32 * NSPLIT, a)?;
-                    let pro = Pro {
-                        mode: 0,
-                        input: self.p(&self.ybuf),
-                        ..Default::default()
-                    };
-                    self.matvec(
-                        &kn,
-                        pro,
-                        &[self.seg(wo, self.p(&self.obuf), e)],
-                        qd,
-                        false,
-                        "o_proj",
-                    )?;
-                }
+                Mixer::Conv { .. } => self.step_conv(&kn, nt, l, pro, proj, pos)?,
+                Mixer::Gdn { .. } => self.step_gdn(&kn, nt, l, pro, proj, pos)?,
+                Mixer::Attn { .. } => self.step_attn(&kn, nt, l, pro, proj, pos)?,
             }
-            let (pw, nw) = match &l.ffn_norm {
-                Some(fnorm) => (self.p(&l.post_attn_norm), self.p(fnorm)),
-                None => (0, self.p(&l.post_attn_norm)),
-            };
-            let pro = Pro {
-                mode: 1,
-                xres: self.p(&self.x[cur]),
-                f: self.p(&self.obuf),
-                pw,
-                nw,
-                xout: self.p(&self.x[cur ^ 1]),
-                eps,
-                ..Default::default()
-            };
-            cur ^= 1;
-            let act = self.p(&self.act);
-            self.matvec(
-                &kn,
-                pro,
-                &[self.seg(&l.gate, act, c.n_ff), self.seg(&l.up, act, c.n_ff)],
-                e,
-                true,
-                "gate_up",
-            )?;
-            let pro = Pro {
-                mode: 0,
-                input: act,
-                ..Default::default()
-            };
-            self.matvec(
-                &kn,
-                pro,
-                &[self.seg(&l.down, self.p(&self.fbuf), e)],
-                c.n_ff,
-                false,
-                "down",
-            )?;
-            if let Some((pg, pj, _)) = &l.ple {
-                // x2 = x1 + norm(ffn); pe = gelu(gate . x2) * inp_pl[il]; pe2 = proj . pe (residual next prologue)
-                let pro = Pro {
-                    mode: 1,
-                    xres: self.p(&self.x[cur]),
-                    f: self.p(&self.fbuf),
-                    pw: opt(&l.post_ffn_norm),
-                    nw: 0,
-                    xout: self.p(&self.x[cur ^ 1]),
-                    eps,
-                    mul: self.p(&self.inp_pl) + (il * npl * 4) as u64,
-                    mul_stride: (c.n_layer * npl) as i32,
-                    ..Default::default()
-                };
-                cur ^= 1;
-                self.matvec(
-                    &kn,
-                    pro,
-                    &[self.seg(pg, self.p(&self.pebuf), npl)],
-                    e,
-                    false,
-                    "ple_gate",
-                )?;
-                let pro = Pro {
-                    mode: 0,
-                    input: self.p(&self.pebuf),
-                    ..Default::default()
-                };
-                self.matvec(
-                    &kn,
-                    pro,
-                    &[self.seg(pj, self.p(&self.pe2buf), e)],
-                    npl,
-                    false,
-                    "ple_out",
-                )?;
-            }
+            cur = self.step_ffn(&kn, il, l, cur)?;
         }
         // head: all tokens for verification, else only the last one through the nt=1 kernels
         let last = self.layers.last().unwrap();
@@ -675,6 +347,397 @@ impl CudaModel {
         self.op(&kn.argmax, cfg, "argmax", OP_ARGMAX, 0, ap)
     }
 
+    /// FFN (post-attention residual + norm, gate/up, down) and, for Gemma 4, the per-layer
+    /// embedding block. Returns the new residual buffer index.
+    fn step_ffn(&self, kn: &Kernels, il: usize, l: &Layer, mut cur: usize) -> Result<usize> {
+        let c = &self.cfg;
+        let (e, eps, npl) = (c.n_embd, c.eps, c.n_pl);
+        let opt = |o: &Option<CudaSlice<f32>>| o.as_ref().map_or(0, |v| self.p(v));
+        let (pw, nw) = match &l.ffn_norm {
+            Some(fnorm) => (self.p(&l.post_attn_norm), self.p(fnorm)),
+            None => (0, self.p(&l.post_attn_norm)),
+        };
+        let pro = Pro {
+            mode: 1,
+            xres: self.p(&self.x[cur]),
+            f: self.p(&self.obuf),
+            pw,
+            nw,
+            xout: self.p(&self.x[cur ^ 1]),
+            eps,
+            ..Default::default()
+        };
+        cur ^= 1;
+        let act = self.p(&self.act);
+        self.matvec(
+            kn,
+            pro,
+            &[self.seg(&l.gate, act, c.n_ff), self.seg(&l.up, act, c.n_ff)],
+            e,
+            true,
+            "gate_up",
+        )?;
+        let pro = Pro {
+            mode: 0,
+            input: act,
+            ..Default::default()
+        };
+        self.matvec(
+            kn,
+            pro,
+            &[self.seg(&l.down, self.p(&self.fbuf), e)],
+            c.n_ff,
+            false,
+            "down",
+        )?;
+        if let Some((pg, pj, _)) = &l.ple {
+            // x2 = x1 + norm(ffn); pe = gelu(gate . x2) * inp_pl[il]; pe2 = proj . pe (residual next prologue)
+            let pro = Pro {
+                mode: 1,
+                xres: self.p(&self.x[cur]),
+                f: self.p(&self.fbuf),
+                pw: opt(&l.post_ffn_norm),
+                nw: 0,
+                xout: self.p(&self.x[cur ^ 1]),
+                eps,
+                mul: self.p(&self.inp_pl) + (il * npl * 4) as u64,
+                mul_stride: (c.n_layer * npl) as i32,
+                ..Default::default()
+            };
+            cur ^= 1;
+            self.matvec(
+                kn,
+                pro,
+                &[self.seg(pg, self.p(&self.pebuf), npl)],
+                e,
+                false,
+                "ple_gate",
+            )?;
+            let pro = Pro {
+                mode: 0,
+                input: self.p(&self.pebuf),
+                ..Default::default()
+            };
+            self.matvec(
+                kn,
+                pro,
+                &[self.seg(pj, self.p(&self.pe2buf), e)],
+                npl,
+                false,
+                "ple_out",
+            )?;
+        }
+        Ok(cur)
+    }
+
+    /// Short-conv mixer (LFM): in_proj, causal conv over the ring, out_proj.
+    fn step_conv(
+        &self,
+        kn: &Kernels,
+        _nt: usize,
+        l: &Layer,
+        pro: Pro,
+        proj: u64,
+        pos: u64,
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let e = self.cfg.n_embd;
+        let Mixer::Conv {
+            in_proj,
+            out_proj,
+            w,
+            ring,
+        } = &l.mixer
+        else {
+            unreachable!()
+        };
+        self.matvec(
+            kn,
+            pro,
+            &[self.seg(in_proj, proj, 3 * e)],
+            e,
+            false,
+            "in_proj",
+        )?;
+        let (cw, rg, y) = (self.p(w), self.p(ring), self.p(&self.ybuf));
+        let (ei, li, slots) = (e as i32, c.conv_l as i32, CONV_SLOTS);
+        let cfg = LaunchConfig {
+            grid_dim: ((e as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let cp = ConvP {
+            bcx: proj,
+            w: cw,
+            ring: rg,
+            y,
+            pos,
+            e: ei,
+            l: li,
+            slots,
+        };
+        self.op(&kn.conv, cfg, "conv", OP_CONV, 0, cp)?;
+        let pro = Pro {
+            mode: 0,
+            input: y,
+            ..Default::default()
+        };
+        self.matvec(
+            kn,
+            pro,
+            &[self.seg(out_proj, self.p(&self.obuf), e)],
+            e,
+            false,
+            "out_proj",
+        )?;
+        Ok(())
+    }
+
+    /// Gated DeltaNet mixer (Qwen3.5): projections, conv, recurrent update, gated norm, out.
+    fn step_gdn(
+        &self,
+        kn: &Kernels,
+        nt: usize,
+        l: &Layer,
+        pro: Pro,
+        proj: u64,
+        pos: u64,
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let e = self.cfg.n_embd;
+        let eps = self.cfg.eps;
+        let Mixer::Gdn {
+            wqkv,
+            wz,
+            walpha,
+            wbeta,
+            wout,
+            conv_w,
+            ring,
+            dt,
+            ssm_a,
+            norm,
+            state,
+            log_k,
+            log_d,
+            log_g,
+        } = &l.mixer
+        else {
+            unreachable!()
+        };
+        let (cd, vd, nv) = (c.gdn_conv_dim(), c.gdn_v_dim(), c.gdn_vheads);
+        let stride = cd + vd + 2 * nv;
+        let segs = [
+            self.seg(wqkv, proj, stride),
+            self.seg(wz, proj + (cd * 4) as u64, stride),
+            self.seg(walpha, proj + ((cd + vd) * 4) as u64, stride),
+            self.seg(wbeta, proj + ((cd + vd + nv) * 4) as u64, stride),
+        ];
+        self.matvec(kn, pro, &segs, e, false, "gdn_proj")?;
+        let (cw, rg, gc) = (self.p(conv_w), self.p(ring), self.p(&self.gconv));
+        let (st_i, cd_i, l_i, slots) = (stride as i32, cd as i32, c.gdn_conv as i32, CONV_SLOTS);
+        let cfg = LaunchConfig {
+            grid_dim: ((cd as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let gcp = GConvP {
+            proj,
+            stride: st_i,
+            w: cw,
+            ring: rg,
+            y: gc,
+            pos,
+            c: cd_i,
+            l: l_i,
+            slots,
+        };
+        self.op(&kn.gdn_conv, cfg, "gdn_conv", OP_GCONV, 0, gcp)?;
+        let gp = GdnP {
+            conv: gc,
+            proj,
+            stride: stride as i32,
+            a_off: (cd + vd) as i32,
+            b_off: (cd + vd + nv) as i32,
+            dt: self.p(dt),
+            ssm_a: self.p(ssm_a),
+            state: self.p(state),
+            out: self.p(&self.gout),
+            log_k: self.p(log_k),
+            log_d: self.p(log_d),
+            log_g: self.p(log_g),
+            commit: self.ctl_p(CTL_COMMIT),
+            phase: self.p(&self.phase),
+            nk: c.gdn_kheads as i32,
+            nv: nv as i32,
+            eps,
+            ntmax: NT_MAX as i32,
+        };
+        let cfg = LaunchConfig {
+            grid_dim: (nv as u32, (c.gdn_state / 4) as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // megakernel blocks have 8 warps = 8 columns, so 16 virtual blocks per head
+        self.op(
+            &kn.gdn_rec,
+            cfg,
+            "gdn_rec",
+            OP_GREC,
+            (nv * c.gdn_state / 8) as i32,
+            gp,
+        )?;
+        let (go, nw, y, z_off, nv_i) = (
+            self.p(&self.gout),
+            self.p(norm),
+            self.p(&self.ybuf),
+            cd as i32,
+            nv as i32,
+        );
+        let cfg = LaunchConfig {
+            grid_dim: (nv as u32, nt as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let gn = GNormP {
+            o: go,
+            proj,
+            stride: st_i,
+            z_off,
+            w: nw,
+            y,
+            nv: nv_i,
+            eps,
+        };
+        self.op(&kn.gdn_norm, cfg, "gdn_norm", OP_GNORM, nv as i32, gn)?;
+        let pro = Pro {
+            mode: 0,
+            input: y,
+            ..Default::default()
+        };
+        self.matvec(
+            kn,
+            pro,
+            &[self.seg(wout, self.p(&self.obuf), e)],
+            vd,
+            false,
+            "ssm_out",
+        )?;
+        Ok(())
+    }
+
+    /// Attention mixer: fused qkv(+gate) matvec, rope + KV write + attention, o_proj.
+    fn step_attn(
+        &self,
+        kn: &Kernels,
+        nt: usize,
+        l: &Layer,
+        pro: Pro,
+        proj: u64,
+        pos: u64,
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let e = self.cfg.n_embd;
+        let eps = self.cfg.eps;
+        let Mixer::Attn {
+            wq,
+            wk,
+            wv,
+            wg,
+            wo,
+            qn,
+            kn: knorm,
+            src,
+            swa,
+            ..
+        } = &l.mixer
+        else {
+            unreachable!()
+        };
+        let skv = self.kv_of(*src)?;
+        let (kc, vc, cap) = (&skv.kc, &skv.vc, skv.cap);
+        let (hd, _) = c.attn_dims(*swa);
+        let (qd, kvd) = (c.n_head * hd, c.n_head_kv * hd);
+        let qw = if c.gate_in_q { 2 * qd } else { qd };
+        let own = wk.is_some();
+        let stride = qw + if own { 2 * kvd } else { 0 } + if wg.is_some() { c.n_head } else { 0 };
+        let mut segs = vec![self.seg(wq, proj, stride)];
+        if let (Some(wk), Some(wv)) = (wk, wv) {
+            segs.push(self.seg(wk, proj + (qw * 4) as u64, stride));
+            segs.push(self.seg(wv, proj + ((qw + kvd) * 4) as u64, stride));
+        }
+        if let Some(wg) = wg {
+            segs.push(self.seg(wg, proj + ((qw + 2 * kvd) * 4) as u64, stride));
+        }
+        self.matvec(kn, pro, &segs, e, false, "qkvg")?;
+        let a = AttnP {
+            qkv: proj,
+            stride: stride as i32,
+            q_hs: if c.gate_in_q {
+                2 * hd as i32
+            } else {
+                hd as i32
+            },
+            k_off: qw as i32,
+            v_off: (qw + kvd) as i32,
+            gate_off: (qw + 2 * kvd) as i32,
+            gate_elem: if c.gate_in_q {
+                1
+            } else if wg.is_some() {
+                0
+            } else {
+                -1
+            },
+            qn: self.p(qn),
+            kn: knorm.as_ref().map_or(0, |k| self.p(k)),
+            inv_freq: if *swa {
+                self.p(&self.inv_freq_swa)
+            } else {
+                self.p(&self.inv_freq_full)
+            },
+            kc: self.p(kc),
+            vc: self.p(vc),
+            cap,
+            window: if *swa { c.n_swa as i32 } else { 0 },
+            pos,
+            eps,
+            part: self.p(&self.part),
+            counter: self.p(&self.counter),
+            out: self.p(&self.ybuf),
+            nsplit: NSPLIT,
+            nh: c.n_head as i32,
+            nkv: c.n_head_kv as i32,
+            scale: c.attn_scale,
+            v_norm: c.v_norm as i32,
+            kv_ro: (!own) as i32,
+        };
+        let f = if hd == c.head_dim {
+            &kn.attn
+        } else {
+            kn.attn2.as_ref().context("attn2 not compiled")?
+        };
+        let cfg = LaunchConfig {
+            grid_dim: (c.n_head_kv as u32, NSPLIT as u32, nt as u32),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: Self::attn_smem(c, nt, hd) as u32,
+        };
+        self.op(f, cfg, "attn", OP_ATTN, c.n_head_kv as i32 * NSPLIT, a)?;
+        let pro = Pro {
+            mode: 0,
+            input: self.p(&self.ybuf),
+            ..Default::default()
+        };
+        self.matvec(
+            kn,
+            pro,
+            &[self.seg(wo, self.p(&self.obuf), e)],
+            qd,
+            false,
+            "o_proj",
+        )?;
+        Ok(())
+    }
+
     /// Captured graph for a step kind (built on first use).
     pub fn graph(&self, kind: StepKind) -> Result<Rc<CudaGraph>> {
         if let Some(g) = self.graphs.borrow().get(&kind) {
@@ -688,10 +751,7 @@ impl CudaModel {
         let host = self.desc_host.borrow().clone();
         self.upload_desc(&host)?;
         let kn = self.kernels(kind.nt)?;
-        let mk = kn
-            .mk
-            .as_ref()
-            .filter(|_| std::env::var("INFERR_MK").is_ok_and(|v| v == "1"));
+        let mk = kn.mk.as_ref().filter(|_| crate::settings::get().megakernel);
         let g = if let Some((f, occ)) = mk {
             // megakernel: record the step as an op list, run it with one persistent launch
             *self.rec.borrow_mut() = Some(vec![]);

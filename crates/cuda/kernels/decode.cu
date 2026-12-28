@@ -1,8 +1,3 @@
-typedef unsigned char u8;
-typedef unsigned short u16;
-typedef unsigned int u32;
-typedef unsigned long long u64;
-
 // NT, HD, NROT, GQA, MV_LIST and MMV_LIST are prepended by the host at NVRTC compile time.
 #ifndef ROWS
 #define ROWS 1
@@ -10,34 +5,11 @@ typedef unsigned long long u64;
 #ifndef SBMAX
 #define SBMAX 4
 #endif
-#define DT_F32 0
-#define DT_F16 1
-#define DT_Q4K 12
-#define DT_Q5K 13
-#define DT_Q6K 14
 
 #define PRO_PLAIN 0
 #define PRO_RESNORM 1
 
-__device__ __forceinline__ float h2f(u16 h) { float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h)); return f; }
-__device__ __forceinline__ u16 f2h(float f) { u16 h; asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f)); return h; }
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
-__device__ __forceinline__ float block_sum(float v, float* red) {
-    v = warp_sum(v);
-    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
-    __syncthreads();
-    if (l == 0) red[w] = v;
-    __syncthreads();
-    float t = l < (int)(blockDim.x >> 5) ? red[l] : 0.f;
-    return warp_sum(t);
-}
-
 // Q6_K is repacked on upload into planes: q (ql 128B + qh 64B per block), sc (16 x i8), d (f16).
-struct Mat { const u8* q; const u8* sc; const u16* d; int dtype; int rows; int K; };
 struct Seg { Mat m; float* out; int out_stride; };
 
 // Activations are quantized per 32 values to int8 in shared memory (like ggml q8_1): xq, scale xd,
@@ -119,7 +91,6 @@ __device__ __forceinline__ void dot_q4k(const u8* const* rp, const XQ& x, float 
             }
     }
 }
-
 
 // Q5_K: Q4_K plus one high bit per value in qh[32] (bit 2g / 2g+1 for the 64-group g).
 template <int K, int R>
@@ -307,11 +278,6 @@ struct Pro {
     int mul_stride;
 };
 
-// tanh via exp: tanhf inflated matvec registers enough to halve occupancy
-__device__ __forceinline__ float gelu_tanh(float x) {
-    const float u = 0.7978845608f * (x + 0.044715f * x * x * x);
-    return x - x / (1.f + __expf(2.f * u));
-}
 __device__ __forceinline__ float act_glu(float g, float u, int mode) { return (mode == 2 ? gelu_tanh(g) : g / (1.f + __expf(-g))) * u; }
 
 __device__ __forceinline__ void ld8(const float* p, float* v) {
@@ -526,7 +492,6 @@ __device__ void matvec_impl(const Pro& p, const Seg* s, int nseg, int gateup, in
 #define MV(KK)     extern "C" __global__ void __launch_bounds__(256) matvec_##KK(Pro p, const Seg* __restrict__ s, int nseg, int gateup) {         extern __shared__ int4 smem4[];         matvec_impl<KK>(p, s, nseg, gateup, blockIdx.x, gridDim.x, (signed char*)smem4);     }     extern "C" __global__ void __launch_bounds__(256) matvecx_##KK(Pro p, const Seg* __restrict__ s, int nseg, int gateup) {         extern __shared__ int4 smem4[];         matvec_impl<KK, MVF_EXT | MVF_GELU | MVF_SCALE>(p, s, nseg, gateup, blockIdx.x, gridDim.x, (signed char*)smem4);     }     extern "C" __global__ void __launch_bounds__(256) matvecg_##KK(Pro p, const Seg* __restrict__ s, int nseg, int gateup) {         extern __shared__ int4 smem4[];         matvec_impl<KK, MVF_GELU>(p, s, nseg, gateup, blockIdx.x, gridDim.x, (signed char*)smem4);     }     extern "C" __global__ void __launch_bounds__(256) matvecs_##KK(Pro p, const Seg* __restrict__ s, int nseg, int gateup) {         extern __shared__ int4 smem4[];         matvec_impl<KK, MVF_SCALE>(p, s, nseg, gateup, blockIdx.x, gridDim.x, (signed char*)smem4);     }
 MV_LIST
 
-
 // ---- multi-token path: int8 tensor cores (mma.sync m16n8k32 / m16n8k16) ----
 // prep_K quantizes the NT input rows once into global memory; mmv_K then has each warp compute a
 // 16-row x 8-token tile over a K slice, and the block's 8 warps (K split 8 ways) reduce in smem.
@@ -536,15 +501,6 @@ __device__ void prep_impl(const Pro& p, signed char* xq, float* xd, float* xs) {
     __shared__ float red[32];
     // all prologue features (Gemma residual scale / no pre-norm): prep is tiny, registers don't matter
     prologue<K, MVF_EXT | MVF_SCALE>(p, xq, xd, xs, red, blockIdx.x, blockIdx.x + 1, true);
-}
-
-__device__ __forceinline__ void mma_k32(int* c, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-__device__ __forceinline__ void mma_k16(int* c, u32 a0, u32 a1, u32 b0) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
-                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a0), "r"(a1), "r"(b0));
 }
 
 #define NTILE ((NT + 7) / 8)
@@ -595,7 +551,6 @@ __device__ __forceinline__ void mmv_q4k(const u8* __restrict__ rows0, int b0, in
         }
     }
 }
-
 
 template <int K>
 __device__ __forceinline__ void mmv_q5k(const u8* __restrict__ rows0, int b0, int b1, const signed char* __restrict__ xq,
@@ -822,30 +777,6 @@ struct AttnP {
 
 // Shared memory bytes of attn_body<HD_> (dynamic: head dim 512 with 16 tokens exceeds 48 KB).
 #define ATTN_SMEM(HD_) ((GQA * (HD_) * 4) + 2 * (NT * (HD_) * 2) + 2 * (4 * GQA * 4) + (4 * GQA * (HD_) * 4))
-
-// lane holds dims lane*DPL ..; NEOX pairs (i, i+NROT/2) for i < NROT/2 sit in lanes l and l ^ (NROT/2/DPL).
-template <int HD_, int NROT_>
-__device__ __forceinline__ void norm_rope(float* v, const float* nw, const float* inv_freq, int pos, float eps) {
-    constexpr int DPL_ = HD_ / 32;
-    const int lane = threadIdx.x & 31;
-    float ss = 0.f;
-#pragma unroll
-    for (int i = 0; i < DPL_; i++) ss += v[i] * v[i];
-    const float rn = rsqrtf(warp_sum(ss) / HD_ + eps);
-#pragma unroll
-    for (int i = 0; i < DPL_; i++) v[i] *= rn * nw[lane * DPL_ + i];
-    constexpr int xo = NROT_ / 2 / DPL_;
-#pragma unroll
-    for (int i = 0; i < DPL_; i++) {
-        const float other = __shfl_xor_sync(0xffffffffu, v[i], xo);
-        const int d = lane * DPL_ + i;
-        if (d < NROT_) {
-            float s, c;
-            sincosf((float)pos * inv_freq[d & (NROT_ / 2 - 1)], &s, &c);
-            v[i] = d < NROT_ / 2 ? v[i] * c - other * s : other * s + v[i] * c;
-        }
-    }
-}
 
 // Uses warps 0-3; extra warps (megakernel blocks of 256) only join the barriers.
 template <int HD_, int NROT_>
@@ -1115,18 +1046,6 @@ __device__ void gdn_norm_body(const GNormP& g, int hv, int t) {
 }
 
 extern "C" __global__ void gdn_norm(GNormP g) { gdn_norm_body(g, blockIdx.x, blockIdx.y); }
-
-// One value j (0..255) of a Q5_K superblock.
-__device__ __forceinline__ float q5k_elem(const u8* blk, int j) {
-    const int g = j >> 6, w = j & 63, hi = w >= 32, l = w & 31, sub = 2 * g + hi;
-    const u8* sc = blk + 4;
-    int s, mn;
-    if (sub < 4) { s = sc[sub] & 63; mn = sc[sub + 4] & 63; }
-    else { s = (sc[sub + 4] & 0xF) | ((sc[sub - 4] >> 6) << 4); mn = (sc[sub + 4] >> 4) | ((sc[sub] >> 6) << 4); }
-    const u8 qb = blk[48 + g * 32 + l];
-    const int q = (hi ? qb >> 4 : qb & 15) | (((blk[16 + l] >> sub) & 1) << 4);
-    return h2f(*(const u16*)blk) * s * q - h2f(*(const u16*)(blk + 2)) * mn;
-}
 
 __device__ float deq(const Mat& m, int row, int i) {
     const int nb = m.K >> 8, b = i >> 8, j = i & 255;

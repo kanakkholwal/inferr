@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail};
 use inferr_proto::BackendClient;
 use inferr_proto::backend::{
-    HealthMessage, ModelOptions, TranscriptRequest, TranscriptResult, TtsRequest,
+    HealthMessage, ModelOptions, PredictOptions, Reply, TranscriptRequest, TranscriptResult,
+    TtsRequest,
 };
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -74,6 +75,10 @@ impl BackendProcess {
             bail!("backend {} failed to load model: {}", self.name, r.message);
         }
         Ok(())
+    }
+
+    pub async fn predict_stream(&self, req: PredictOptions) -> Result<tonic::Streaming<Reply>> {
+        Ok(self.client.clone().predict_stream(req).await?.into_inner())
     }
 
     pub async fn transcribe(&self, req: TranscriptRequest) -> Result<TranscriptResult> {

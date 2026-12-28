@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 const SRC: &str = include_str!("../../kernels/decode.cu");
+const COMMON: &str = include_str!("../../kernels/common.cuh");
 const DT_F16: i32 = 1;
 const DT_Q4K: i32 = 12;
 const DT_Q5K: i32 = 13;
@@ -33,10 +34,7 @@ const GEMM_RESERVE: usize = 160 << 20;
 pub const NT_MAX: usize = 16;
 /// Steps with at least this many tokens use the int8 tensor-core path.
 fn mma_min() -> usize {
-    std::env::var("INFERR_MMA_MIN")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8)
+    crate::settings::get().mma_min
 }
 
 #[repr(C)]
@@ -429,6 +427,8 @@ pub struct CudaModel {
     desc_host: RefCell<Vec<Seg>>,
     desc_dev: CudaSlice<Seg>,
     dry: Cell<bool>,
+    /// GEMM prefill allowed (INFERR_NO_GEMM clears it; pathcheck toggles it).
+    gemm: Cell<bool>,
     pf: RefCell<Option<prefill::Prefill>>,
     /// megakernel program recorder (Some while building) and per-graph op buffers
     rec: RefCell<Option<Vec<Op>>>,

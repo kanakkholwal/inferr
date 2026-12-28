@@ -58,6 +58,10 @@ known_usecases: [transcript]  # chat | transcript | tts
 vram_mb: 0                    # VRAM held while loaded (0 = CPU)
 ```
 
+A YAML with `known_usecases: [chat]` serves `/v1/chat/completions` through the backend's
+`PredictStream` (e.g. LocalAI's llama.cpp backend on machines without NVIDIA), alongside the
+native engine.
+
 ## Build
 
 Requires Rust (2024 edition), an NVIDIA driver and the CUDA 13 toolkit (NVRTC + cuBLAS DLLs on `PATH`).
@@ -101,6 +105,7 @@ Environment:
 | `BOS=1` | Prepend BOS to raw prompts |
 | `INFERR_CACHE_MB` | Prompt cache size in host RAM (default 256) |
 | `INFERR_NO_GEMM=1` | Force graph prefill |
+| `INFERR_FORCE_GEMM=1` | GEMM prefill even when free VRAM looks too low (testing) |
 | `INFERR_NP` | Prefill chunk size (default sized to free VRAM) |
 | `VERBOSE=1` | Print kernel and buffer choices |
 | `INFERR_WHISPER_THREADS` | Whisper CPU threads (default: physical cores) |
@@ -108,14 +113,22 @@ Environment:
 ## Layout
 
 ```
-crates/core      GGUF loader, tokenizers, model configs, f32 CPU reference
-crates/cuda      native CUDA engine: decode graphs, GEMM prefill, spec decoding, prompt cache
-  kernels/*.cu   CUDA kernels (decode, prefill)
-  src/bin/       inferr CLI, microbenchmarks
-crates/server    OpenAI-compatible server: router, backend manager, native LLM worker
-crates/proto     LocalAI backend.proto (vendored, MIT) compiled with protox
-crates/backends  backend process supervisor and gRPC client
-crates/whisper   inferr-whisper backend
-crates/kokoro    inferr-kokoro backend
-bench/, tools/   benchmark scripts, build setup, tokenizer and server tests
+crates/core          GGUF loader, tokenizers, model configs, f32 CPU reference
+crates/cuda          native CUDA engine
+  src/cuda/mod.rs    shared types, kernel param mirrors, launch! macro
+  src/cuda/load.rs   weight upload and buffers
+  src/cuda/kernels.rs  NVRTC compile + PTX cache, kernel tables
+  src/cuda/step.rs   decode/verify step graph: one method per mixer (conv, gdn, attn) + ffn
+  src/cuda/prefill.rs  GEMM prefill: same per-mixer split over a chunk
+  src/cuda/state.rs  control block, KV growth, snapshots for the prompt cache
+  src/settings.rs    every INFERR_* env knob, read once
+  kernels/           common.cuh (shared helpers), decode.cu, prefill.cu
+  examples/          bandwidth and GEMM microbenchmarks
+crates/server        OpenAI API: ChatBackend trait (native CUDA or remote gRPC), audio routes,
+                     backend manager (lazy start, idle unload, VRAM eviction)
+crates/proto         LocalAI backend.proto (vendored, MIT) + shared backend helpers
+crates/backends      backend process supervisor and gRPC client
+crates/whisper       inferr-whisper backend
+crates/kokoro        inferr-kokoro backend
+bench/, tools/       benchmark scripts, build setup, tokenizer and server tests
 ```

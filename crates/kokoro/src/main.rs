@@ -1,5 +1,5 @@
 use inferr_proto::backend::{HealthMessage, ModelOptions, Reply, Result as RpcResult, TtsRequest};
-use inferr_proto::{Backend, BackendServer};
+use inferr_proto::{Backend, util};
 use loqui_g2p::OovFallback;
 use loqui_kokoro::{Blend, Device, Kokoro, KokoroModel, SAMPLE_RATE, post};
 use std::path::{Path, PathBuf};
@@ -40,30 +40,15 @@ fn wav16(samples: &[f32]) -> Vec<u8> {
     out
 }
 
-fn fail(message: String) -> Response<RpcResult> {
-    Response::new(RpcResult {
-        success: false,
-        message,
-        ..Default::default()
-    })
-}
-
 #[tonic::async_trait]
 impl Backend for KokoroBackend {
     async fn health(&self, _: Request<HealthMessage>) -> Result<Response<Reply>, Status> {
-        Ok(Response::new(Reply {
-            message: b"OK".to_vec(),
-            ..Default::default()
-        }))
+        Ok(util::health_ok())
     }
 
     async fn load_model(&self, req: Request<ModelOptions>) -> Result<Response<RpcResult>, Status> {
         let o = req.into_inner();
-        let model = if o.model_file.is_empty() {
-            Path::new(&o.model_path).join(&o.model)
-        } else {
-            PathBuf::from(&o.model_file)
-        };
+        let model = util::model_file(&o);
         let voices = voices_dir(&o, &model);
         let device = if o.cuda && cfg!(feature = "cuda") {
             Device::Cuda(0)
@@ -78,22 +63,15 @@ impl Backend for KokoroBackend {
         match loaded {
             Ok(m) => {
                 *self.tts.lock().unwrap() = Some(Kokoro::new(m, voices, OovFallback::Neural));
-                Ok(Response::new(RpcResult {
-                    success: true,
-                    message: "loaded".into(),
-                    ..Default::default()
-                }))
+                Ok(util::ok("loaded"))
             }
-            Err(e) => Ok(fail(e.to_string())),
+            Err(e) => Ok(util::fail(e.to_string())),
         }
     }
 
     async fn free(&self, _: Request<HealthMessage>) -> Result<Response<RpcResult>, Status> {
         *self.tts.lock().unwrap() = None;
-        Ok(Response::new(RpcResult {
-            success: true,
-            ..Default::default()
-        }))
+        Ok(util::ok("freed"))
     }
 
     async fn tts(&self, req: Request<TtsRequest>) -> Result<Response<RpcResult>, Status> {
@@ -124,22 +102,13 @@ impl Backend for KokoroBackend {
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
         Ok(match res {
-            Ok(()) => Response::new(RpcResult {
-                success: true,
-                ..Default::default()
-            }),
-            Err(e) => fail(format!("{e:#}")),
+            Ok(()) => util::ok("spoken"),
+            Err(e) => util::fail(format!("{e:#}")),
         })
     }
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let addr = inferr_proto::addr_arg("127.0.0.1:50052").parse()?;
-    eprintln!("inferr-kokoro listening on {addr}");
-    tonic::transport::Server::builder()
-        .add_service(BackendServer::new(KokoroBackend::default()))
-        .serve(addr)
-        .await?;
-    Ok(())
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    util::serve("inferr-kokoro", KokoroBackend::default(), "127.0.0.1:50052").await
 }
