@@ -10,6 +10,21 @@ typedef unsigned long long u64;
 #define DT_Q5K 13
 #define DT_Q6K 14
 
+// Prologue of a matvec/GEMM input: residual update, optional post-norm of a pending branch, pre-norm.
+struct Pro {
+    int mode;
+    const float* in;    // PLAIN: [NT][K]
+    const float* xres;  // RESNORM: residual stream [NT][K]
+    const float* f;     // RESNORM: pending branch output added after its post-norm (nullable)
+    const float* pw;    // post-norm weight for f
+    const float* nw;    // pre-norm weight
+    float* xout;        // updated residual (written by block 0)
+    float eps;
+    float scale;        // RESNORM: residual multiplied after the update (0 = 1); Gemma layer_output_scale
+    const float* mul;   // epilogue: out = gelu(acc) * mul[t * mul_stride + row] (Gemma per-layer input gate)
+    int mul_stride;
+};
+
 struct Mat { const u8* q; const u8* sc; const u16* d; int dtype; int rows; int K; };
 
 __device__ __forceinline__ float h2f(u16 h) { float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h)); return f; }

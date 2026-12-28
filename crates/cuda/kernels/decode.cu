@@ -264,19 +264,6 @@ __device__ __forceinline__ void dot_rows(int dtype, const Mat* const* m, const i
     }
 }
 
-struct Pro {
-    int mode;
-    const float* in;    // PLAIN: [NT][K]
-    const float* xres;  // RESNORM: residual stream [NT][K]
-    const float* f;     // RESNORM: pending branch output added after its post-norm (nullable)
-    const float* pw;    // post-norm weight for f
-    const float* nw;    // pre-norm weight
-    float* xout;        // updated residual (written by block 0)
-    float eps;
-    float scale;        // RESNORM: residual multiplied after the update (0 = 1); Gemma layer_output_scale
-    const float* mul;   // epilogue: out = gelu(acc) * mul[t * mul_stride + row] (Gemma per-layer input gate)
-    int mul_stride;
-};
 
 __device__ __forceinline__ float act_glu(float g, float u, int mode) { return (mode == 2 ? gelu_tanh(g) : g / (1.f + __expf(-g))) * u; }
 

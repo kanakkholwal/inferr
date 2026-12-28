@@ -62,10 +62,10 @@ fn main() -> Result<()> {
         a.prompt.clone()
     };
     let mut ids = tok.encode(&text);
-    if std::env::var("BOS").is_ok() {
-        if let Some(b) = tok.bos {
-            ids.insert(0, b);
-        }
+    if std::env::var("BOS").is_ok()
+        && let Some(b) = tok.bos
+    {
+        ids.insert(0, b);
     }
     eprintln!("prompt tokens: {}", ids.len());
     match a.cmd.as_str() {
@@ -92,7 +92,7 @@ fn cmd_tok(_a: &Args, _g: &Gguf, _tok: &Tokenizer, ids: &[u32]) -> Result<()> {
 /// Greedy decode on the f32 CPU reference.
 fn cmd_ref(a: &Args, g: &Gguf, tok: &Tokenizer, ids: &[u32]) -> Result<()> {
     {
-        let mut m = CpuRef::new(&g)?;
+        let mut m = CpuRef::new(g)?;
         let mut logits = vec![];
         for &t in ids {
             logits = m.forward(t)?;
@@ -111,7 +111,7 @@ fn cmd_ref(a: &Args, g: &Gguf, tok: &Tokenizer, ids: &[u32]) -> Result<()> {
 /// Matvec kernel bandwidth benchmark.
 fn cmd_mvbench(a: &Args, g: &Gguf, _tok: &Tokenizer, _ids: &[u32]) -> Result<()> {
     {
-        let m = CudaModel::load(&g, 4096)?;
+        let m = CudaModel::load(g, 4096)?;
         m.mvbench(a.nt)?;
     }
     Ok(())
@@ -121,15 +121,15 @@ fn cmd_mvbench(a: &Args, g: &Gguf, _tok: &Tokenizer, _ids: &[u32]) -> Result<()>
 fn cmd_check(a: &Args, g: &Gguf, _tok: &Tokenizer, ids: &[u32]) -> Result<()> {
     {
         // compares last-token logits of a chunked GPU prefill against the CPU reference
-        let m = CudaModel::load(&g, 4096)?;
-        m.prefill(&ids, 0, a.nt)?;
+        let m = CudaModel::load(g, 4096)?;
+        m.prefill(ids, 0, a.nt)?;
         m.stream.synchronize()?;
         let mut gpu = m.read_logits(0)?;
         if m.cfg.softcap > 0.0 {
             let cap = m.cfg.softcap;
             gpu.iter_mut().for_each(|v| *v = cap * (*v / cap).tanh());
         }
-        let mut r = CpuRef::new(&g)?;
+        let mut r = CpuRef::new(g)?;
         let mut cpu = vec![];
         for &t in ids {
             cpu = r.forward(t)?;
@@ -155,7 +155,7 @@ fn cmd_check(a: &Args, g: &Gguf, _tok: &Tokenizer, ids: &[u32]) -> Result<()> {
 fn cmd_gen(a: &Args, g: &Gguf, tok: &Tokenizer, ids: &[u32]) -> Result<()> {
     {
         let t0 = Instant::now();
-        let m = CudaModel::load(&g, 8192)?;
+        let m = CudaModel::load(g, 8192)?;
         m.ensure_ctx(ids.len() + a.n + 32)?;
         eprintln!(
             "load {:.2}s, weights+state+kv {:.1} MiB",
@@ -177,16 +177,16 @@ fn cmd_gen(a: &Args, g: &Gguf, tok: &Tokenizer, ids: &[u32]) -> Result<()> {
             }
         }
         // warm-up: first use compiles/loads the prefill module and initializes cuBLAS
-        m.prefill(&ids, 0, a.nt)?;
+        m.prefill(ids, 0, a.nt)?;
         m.stream.synchronize()?;
         let t1 = Instant::now();
-        m.prefill(&ids, 0, a.nt)?;
+        m.prefill(ids, 0, a.nt)?;
         m.stream.synchronize()?;
         let pp = t1.elapsed().as_secs_f64();
         let t2 = Instant::now();
         let out = if m.cfg.n_pl > 0 {
             // per-layer embedding rows come from the host, so decode is host-driven (no device feedback)
-            let (out, _) = inferr_cuda::spec::generate(&m, &ids, a.n, &[1], a.nt)?;
+            let (out, _) = inferr_cuda::spec::generate(&m, ids, a.n, &[1], a.nt)?;
             out
         } else {
             for _ in 1..a.n {
@@ -209,7 +209,7 @@ fn cmd_gen(a: &Args, g: &Gguf, tok: &Tokenizer, ids: &[u32]) -> Result<()> {
             (a.n - 1) as f64 / tg
         );
         if std::env::var("PROF").is_ok() {
-            let prof = m.profile(|| m.prefill(&ids, 0, a.nt))?;
+            let prof = m.profile(|| m.prefill(ids, 0, a.nt))?;
             let tot: f32 = prof.iter().map(|p| p.1).sum();
             eprintln!("profile prefill {} tok:", ids.len());
             for (l, ms, n) in &prof {
@@ -239,7 +239,7 @@ fn cmd_gen(a: &Args, g: &Gguf, tok: &Tokenizer, ids: &[u32]) -> Result<()> {
 /// Speculative vs greedy decoding (outputs must match).
 fn cmd_spec(a: &Args, g: &Gguf, tok: &Tokenizer, ids: &[u32]) -> Result<()> {
     {
-        let m = CudaModel::load(&g, 8192)?;
+        let m = CudaModel::load(g, 8192)?;
         m.ensure_ctx(ids.len() + a.n + 32)?;
         let sizes: Vec<usize> = std::env::var("SIZES")
             .unwrap_or("2,4,8".into())
@@ -267,13 +267,13 @@ fn cmd_spec(a: &Args, g: &Gguf, tok: &Tokenizer, ids: &[u32]) -> Result<()> {
             chain: true,
         })?;
         let tp = Instant::now();
-        m.prefill(&ids, 0, a.nt)?;
+        m.prefill(ids, 0, a.nt)?;
         m.stream.synchronize()?;
         let pf0 = tp.elapsed().as_secs_f64();
         let t0 = Instant::now();
         let (base, base_t) = if m.cfg.n_pl > 0 {
             // Gemma 4 needs host-driven steps (per-layer rows come from the host); minus its prefill
-            let (out, _) = inferr_cuda::spec::generate(&m, &ids, a.n, &[1], a.nt)?;
+            let (out, _) = inferr_cuda::spec::generate(&m, ids, a.n, &[1], a.nt)?;
             (out, t0.elapsed().as_secs_f64() - pf0)
         } else {
             for _ in 1..a.n {
@@ -286,14 +286,14 @@ fn cmd_spec(a: &Args, g: &Gguf, tok: &Tokenizer, ids: &[u32]) -> Result<()> {
         m.stream.synchronize()?;
         // speculative (timing includes its own prefill, so subtract a measured prefill)
         // warm-up: first use compiles/loads the prefill module and initializes cuBLAS
-        m.prefill(&ids, 0, a.nt)?;
+        m.prefill(ids, 0, a.nt)?;
         m.stream.synchronize()?;
         let t1 = Instant::now();
-        m.prefill(&ids, 0, a.nt)?;
+        m.prefill(ids, 0, a.nt)?;
         m.stream.synchronize()?;
         let pf = t1.elapsed().as_secs_f64();
         let t2 = Instant::now();
-        let (out, st) = inferr_cuda::spec::generate(&m, &ids, a.n, &sizes, a.nt)?;
+        let (out, st) = inferr_cuda::spec::generate(&m, ids, a.n, &sizes, a.nt)?;
         let spec_t = t2.elapsed().as_secs_f64() - pf;
         println!("{}", tok.decode(&out));
         let same = out == base;
@@ -337,12 +337,12 @@ fn cmd_spec(a: &Args, g: &Gguf, tok: &Tokenizer, ids: &[u32]) -> Result<()> {
 fn cmd_pathcheck(a: &Args, g: &Gguf, _tok: &Tokenizer, ids: &[u32]) -> Result<()> {
     {
         // GEMM prefill vs graph prefill (already checked against the CPU reference) on the GPU
-        let m = CudaModel::load(&g, 8192)?;
-        m.prefill(&ids, 0, a.nt)?;
+        let m = CudaModel::load(g, 8192)?;
+        m.prefill(ids, 0, a.nt)?;
         m.stream.synchronize()?;
         let big = m.read_logits(0)?;
         m.set_gemm(false);
-        m.prefill(&ids, 0, a.nt)?;
+        m.prefill(ids, 0, a.nt)?;
         m.stream.synchronize()?;
         let small = m.read_logits(0)?;
         m.set_gemm(true);
@@ -365,7 +365,7 @@ fn cmd_pathcheck(a: &Args, g: &Gguf, _tok: &Tokenizer, ids: &[u32]) -> Result<()
 fn cmd_cachetest(a: &Args, g: &Gguf, _tok: &Tokenizer, ids: &[u32]) -> Result<()> {
     {
         // restore must reproduce the exact state: same suffix path, bit-identical logits
-        let m = CudaModel::load(&g, 8192)?;
+        let m = CudaModel::load(g, 8192)?;
         let split = ids.len() - 40;
         m.prefill_bulk(&ids[..split], 0)?;
         m.stream.synchronize()?;
@@ -390,7 +390,7 @@ fn cmd_cachetest(a: &Args, g: &Gguf, _tok: &Tokenizer, ids: &[u32]) -> Result<()
             .map(|(x, y)| (x - y).abs())
             .fold(0f32, f32::max);
         let t = Instant::now();
-        m.prefill(&ids, 0, a.nt)?;
+        m.prefill(ids, 0, a.nt)?;
         m.stream.synchronize()?;
         let tf = t.elapsed().as_secs_f64();
         println!(

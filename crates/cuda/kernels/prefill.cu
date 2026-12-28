@@ -55,8 +55,6 @@ extern "C" __global__ void deq_f16(Mat m, u16* out) {
     *(uint4*)(out + (size_t)row * m.K + b * 256 + e0) = o;
 }
 
-// Prefix of the decode Pro: scale multiplies the updated residual (0 = 1), nw == null skips the pre-norm.
-struct Pro { int mode; const float* in; const float* xres; const float* f; const float* pw; const float* nw; float* xout; float eps; float scale; };
 
 // Block per token: residual update (optional post-norm of f), then pre-norm -> fp16 GEMM input.
 extern "C" __global__ void prep_f16(Pro p, int K, u16* xh) {

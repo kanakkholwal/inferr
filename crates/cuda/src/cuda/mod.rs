@@ -307,6 +307,39 @@ struct Layer {
     out_scale: f32,
 }
 
+/// Which branch output a layer leaves for the next prologue to fold into the residual.
+#[derive(Clone, Copy)]
+enum Tail {
+    Ffn,
+    /// Gemma 4 per-layer embedding block.
+    Ple,
+}
+
+// Architecture differences are resolved here once, so the decode and prefill paths only map
+// the answers onto their own buffers.
+impl Layer {
+    /// Residual update left pending: (branch, its post-norm weight, residual scale with 0 = 1).
+    fn tail(&self) -> (Tail, Option<&CudaSlice<f32>>, f32) {
+        match &self.ple {
+            Some((_, _, post)) => (Tail::Ple, Some(post), self.out_scale),
+            None => (Tail::Ffn, self.post_ffn_norm.as_ref(), 0.0),
+        }
+    }
+
+    /// FFN prologue norms: (post-norm of the attention output when separate, pre-FFN norm).
+    fn ffn_norms(&self) -> (Option<&CudaSlice<f32>>, &CudaSlice<f32>) {
+        match &self.ffn_norm {
+            Some(f) => (Some(&self.post_attn_norm), f),
+            None => (None, &self.post_attn_norm),
+        }
+    }
+}
+
+/// Gate activation id shared by the decode and prefill kernels: 1 = SiLU, 2 = GELU (Gemma).
+fn act_code(c: &Config) -> i32 {
+    if c.gelu { 2 } else { 1 }
+}
+
 /// One NVRTC build of decode.cu for a fixed tokens-per-step.
 struct Kernels {
     _module: Arc<CudaModule>,

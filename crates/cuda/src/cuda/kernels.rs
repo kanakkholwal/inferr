@@ -2,8 +2,23 @@ use super::*;
 
 impl CudaModel {
     /// NVRTC-compiles `defines` + common.cuh + `body`; PTX is cached on disk by content hash.
-    pub(super) fn compile_module(&self, defines: &str, body: &str) -> Result<Arc<CudaModule>> {
-        let src = format!("{defines}\n{COMMON}\n{body}");
+    /// `layouts` (CUDA struct, Rust size) become static_asserts, so a param struct drifting apart
+    /// between Rust and CUDA fails the compile instead of corrupting kernel arguments.
+    pub(super) fn compile_module(
+        &self,
+        defines: &str,
+        body: &str,
+        layouts: &[(&str, usize)],
+    ) -> Result<Arc<CudaModule>> {
+        let asserts: String = layouts
+            .iter()
+            .map(|(n, sz)| {
+                format!(
+                    "static_assert(sizeof({n}) == {sz}, \"{n}: Rust and CUDA layouts differ\");\n"
+                )
+            })
+            .collect();
+        let src = format!("{defines}\n{COMMON}\n{body}\n{asserts}");
         let key = hash(&format!("{}{src}", self.arch));
         let path = cache_dir().join(format!("{key:016x}.ptx"));
         let ptx = match std::fs::read_to_string(&path) {
@@ -43,7 +58,7 @@ impl CudaModel {
         if hd2 != c.head_dim {
             defs += &format!("#define HD2 {hd2}\n#define NROT2 {nr2}\n");
         }
-        let module = self.compile_module(&defs, SRC)?;
+        let module = self.compile_module(&defs, SRC, &decode_layouts())?;
         let mut matvec = HashMap::new();
         let mut matvecv = HashMap::new();
         let mut occ = HashMap::new();
@@ -173,4 +188,22 @@ impl CudaModel {
     pub(super) fn mv_smem(nt: usize, k: usize) -> usize {
         nt * k + 2 * nt * (k / 32) * 4
     }
+}
+
+/// Param structs passed by value to decode.cu kernels, mirrored in mod.rs.
+fn decode_layouts() -> Vec<(&'static str, usize)> {
+    use std::mem::size_of;
+    vec![
+        ("Mat", size_of::<Mat>()),
+        ("Seg", size_of::<Seg>()),
+        ("Pro", size_of::<Pro>()),
+        ("AttnP", size_of::<AttnP>()),
+        ("GdnP", size_of::<GdnP>()),
+        ("ConvP", size_of::<ConvP>()),
+        ("GConvP", size_of::<GConvP>()),
+        ("GNormP", size_of::<GNormP>()),
+        ("EmbedP", size_of::<EmbedP>()),
+        ("PleP", size_of::<PleP>()),
+        ("ArgP", size_of::<ArgP>()),
+    ]
 }

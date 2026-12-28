@@ -157,7 +157,14 @@ impl CudaModel {
                 c.n_rot,
                 c.n_head / c.n_head_kv.max(1)
             );
-            let module = self.compile_module(&defs, SRC_P)?;
+            let layouts = [
+                ("Mat", std::mem::size_of::<Mat>()),
+                ("Pro", std::mem::size_of::<Pro>()),
+                ("GdnPN", std::mem::size_of::<GdnN>()),
+                ("KvP", std::mem::size_of::<KvP>()),
+                ("AttnN", std::mem::size_of::<AttnN>()),
+            ];
+            let module = self.compile_module(&defs, SRC_P, &layouts)?;
             let mut f = HashMap::new();
             for n in [
                 "deq_f16",
@@ -434,7 +441,6 @@ impl CudaModel {
             let sc = c.embed_scale;
             launch!(self, &p.f["embed_n"], cfg, "embed"; &self.emb.mat, &tok, &x, &sc)?;
         }
-        let opt = |o: &Option<CudaSlice<f32>>| o.as_ref().map_or(0, |v| self.p(v));
         let npl = c.n_pl;
         if let (Some(plp), Some(pln)) = (&self.pl_proj, &self.pl_norm) {
             self.prep_plain(p, self.p(&p.x[0]), e, n)?;
@@ -455,14 +461,15 @@ impl CudaModel {
         }
         // residual update still pending from the previous layer: (branch output, its post-norm, scale)
         let pending = |il: usize| -> (u64, u64, f32) {
-            if il == 0 {
+            let Some(prev) = il.checked_sub(1).map(|i| &self.layers[i]) else {
                 return (0, 0, 0.0);
-            }
-            let pl = &self.layers[il - 1];
-            match &pl.ple {
-                Some((_, _, post)) => (self.p(&p.pe2buf), self.p(post), pl.out_scale),
-                None => (self.p(&p.fbuf), opt(&pl.post_ffn_norm), 0.0),
-            }
+            };
+            let (tail, post, scale) = prev.tail();
+            let f = match tail {
+                Tail::Ple => self.p(&p.pe2buf),
+                Tail::Ffn => self.p(&p.fbuf),
+            };
+            (f, post.map_or(0, |w| self.p(w)), scale)
         };
         for (il, l) in self.layers.iter().enumerate() {
             let (pf, ppw, psc) = pending(il);
@@ -509,10 +516,8 @@ impl CudaModel {
         let c = &self.cfg;
         let (e, eps, npl, ni) = (c.n_embd, c.eps, c.n_pl, n as i32);
         let opt = |o: &Option<CudaSlice<f32>>| o.as_ref().map_or(0, |v| self.p(v));
-        let (pw, nw) = match &l.ffn_norm {
-            Some(fnorm) => (self.p(&l.post_attn_norm), self.p(fnorm)),
-            None => (0, self.p(&l.post_attn_norm)),
-        };
+        let (post, pre) = l.ffn_norms();
+        let (pw, nw) = (post.map_or(0, |w| self.p(w)), self.p(pre));
         let pro = Pro {
             mode: 1,
             xres: self.p(&p.x[cur]),
@@ -534,7 +539,7 @@ impl CudaModel {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        let act = if c.gelu { 2i32 } else { 1i32 };
+        let act = act_code(c);
         launch!(self, &p.f["silu_mul"], cfg, "silu"; &go, &uo, &cnt, &act)?;
         self.prep_plain(p, go, c.n_ff, n)?;
         self.gemm(p, &l.down, n, self.p(&p.fbuf), e)?;
