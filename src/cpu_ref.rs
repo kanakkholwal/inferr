@@ -33,6 +33,11 @@ fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     x.iter().zip(w).map(|(a, b)| a * s * b).collect()
 }
 
+/// tanh-approximated GELU (ggml_gelu)
+fn gelu(x: f32) -> f32 {
+    0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh())
+}
+
 fn rope_neox(x: &mut [f32], pos: usize, base: f32, factors: Option<&[f32]>) {
     let d = x.len();
     for i in 0..d / 2 {
@@ -96,6 +101,34 @@ impl<'a> CpuRef<'a> {
             &mut x,
         );
         let nv = |n: &str| -> Result<Vec<f32>> { Ok(vec_f32(g, g.tensor(n)?)) };
+        x.iter_mut().for_each(|v| *v *= c.embed_scale);
+        // Gemma 4 per-layer inputs: projection of the scaled embedding (norm per layer slice) plus
+        // the token's row of the per-layer embedding table
+        let mut inp_pl = vec![];
+        if c.n_pl > 0 {
+            let npl = c.n_pl;
+            let proj = matvec(g, g.tensor("per_layer_model_proj.weight")?, &x);
+            let pnw = nv("per_layer_proj_norm.weight")?;
+            let tab = g.tensor("per_layer_token_embd.weight")?;
+            let trb = tab.dtype.row_bytes(npl * c.n_layer);
+            let mut row = vec![0f32; npl * c.n_layer];
+            dequant_row(
+                tab.dtype,
+                &g.data(tab)[token as usize * trb..(token as usize + 1) * trb],
+                &mut row,
+            );
+            let s2 = std::f32::consts::FRAC_1_SQRT_2;
+            for l in 0..c.n_layer {
+                let sl = &proj[l * npl..(l + 1) * npl];
+                let ms = sl.iter().map(|v| v * v).sum::<f32>() / npl as f32;
+                let r = 1.0 / (ms + c.eps * e as f32).sqrt();
+                for i in 0..npl {
+                    inp_pl.push(
+                        sl[i] * r * pnw[i] * s2 + row[l * npl + i] * (npl as f32).sqrt() * s2,
+                    );
+                }
+            }
+        }
         for il in 0..c.n_layer {
             let w = |n: &str| t(g, il, n);
             let h = rmsnorm(&x, &vec_f32(g, w("attn_norm")?), c.eps);
@@ -121,11 +154,13 @@ impl<'a> CpuRef<'a> {
                     matvec(g, w("shortconv.out_proj")?, &y)
                 }
                 LayerKind::Attn { swa } => {
-                    let hd = c.head_dim;
+                    let (hd, nr) = c.attn_dims(swa);
+                    let src = c.kv_src(il);
+                    let nq = c.n_head * hd;
                     let qf = matvec(g, w("attn_q")?, &h);
                     let (mut q, qgate) = if c.gate_in_q {
-                        let mut q = vec![0f32; c.q_dim()];
-                        let mut gt = vec![0f32; c.q_dim()];
+                        let mut q = vec![0f32; nq];
+                        let mut gt = vec![0f32; nq];
                         for hh in 0..c.n_head {
                             q[hh * hd..(hh + 1) * hd]
                                 .copy_from_slice(&qf[hh * 2 * hd..hh * 2 * hd + hd]);
@@ -136,45 +171,56 @@ impl<'a> CpuRef<'a> {
                     } else {
                         (qf, None)
                     };
-                    let mut k = matvec(g, w("attn_k")?, &h);
-                    let v = matvec(g, w("attn_v")?, &h);
-                    let gate = if c.gate_in_q {
-                        vec![]
-                    } else {
-                        matvec(g, w("attn_gate")?, &h)
+                    let gate = match w("attn_gate") {
+                        Ok(t) if !c.gate_in_q => matvec(g, t, &h),
+                        _ => vec![],
                     };
                     let qn = vec_f32(g, w("attn_q_norm")?);
-                    let kn = vec_f32(g, w("attn_k_norm")?);
                     let base = if swa { c.rope_base_swa } else { c.rope_base };
                     let fac = if swa {
                         None
                     } else {
                         self.rope_freqs.as_deref()
                     };
-                    let nr = c.n_rot;
                     for hh in q.chunks_mut(hd) {
                         let n = rmsnorm(hh, &qn, c.eps);
                         hh.copy_from_slice(&n);
                         rope_neox(&mut hh[..nr], self.pos, base, fac);
                     }
-                    for hh in k.chunks_mut(hd) {
-                        let n = rmsnorm(hh, &kn, c.eps);
-                        hh.copy_from_slice(&n);
-                        rope_neox(&mut hh[..nr], self.pos, base, fac);
+                    if src == il {
+                        let mut k = matvec(g, w("attn_k")?, &h);
+                        let mut v = matvec(g, w("attn_v")?, &h);
+                        let kn = vec_f32(g, w("attn_k_norm")?);
+                        for hh in k.chunks_mut(hd) {
+                            let n = rmsnorm(hh, &kn, c.eps);
+                            hh.copy_from_slice(&n);
+                            rope_neox(&mut hh[..nr], self.pos, base, fac);
+                        }
+                        if c.v_norm {
+                            let ones = vec![1f32; hd];
+                            for hh in v.chunks_mut(hd) {
+                                let n = rmsnorm(hh, &ones, c.eps);
+                                hh.copy_from_slice(&n);
+                            }
+                        }
+                        self.k_cache[il].push(k);
+                        self.v_cache[il].push(v);
                     }
-                    self.k_cache[il].push(k);
-                    self.v_cache[il].push(v);
                     let tlen = self.pos + 1;
                     let start = if swa { tlen.saturating_sub(c.n_swa) } else { 0 };
                     let grp = c.n_head / c.n_head_kv;
-                    let scale = 1.0 / (hd as f32).sqrt();
-                    let mut out = vec![0f32; c.q_dim()];
+                    let scale = if c.attn_scale > 0.0 {
+                        c.attn_scale
+                    } else {
+                        1.0 / (hd as f32).sqrt()
+                    };
+                    let mut out = vec![0f32; nq];
                     for hq in 0..c.n_head {
                         let kh = hq / grp;
                         let qh = &q[hq * hd..(hq + 1) * hd];
                         let s: Vec<f32> = (start..tlen)
                             .map(|p| {
-                                let kk = &self.k_cache[il][p][kh * hd..(kh + 1) * hd];
+                                let kk = &self.k_cache[src][p][kh * hd..(kh + 1) * hd];
                                 qh.iter().zip(kk).map(|(a, b)| a * b).sum::<f32>() * scale
                             })
                             .collect();
@@ -182,7 +228,7 @@ impl<'a> CpuRef<'a> {
                         let ex: Vec<f32> = s.iter().map(|v| (v - m).exp()).collect();
                         let sum: f32 = ex.iter().sum();
                         for (i, p) in (start..tlen).enumerate() {
-                            let vv = &self.v_cache[il][p][kh * hd..(kh + 1) * hd];
+                            let vv = &self.v_cache[src][p][kh * hd..(kh + 1) * hd];
                             for d in 0..hd {
                                 out[hq * hd + d] += ex[i] / sum * vv[d];
                             }
@@ -190,6 +236,7 @@ impl<'a> CpuRef<'a> {
                         for d in 0..hd {
                             let gl = match &qgate {
                                 Some(gt) => gt[hq * hd + d],
+                                None if gate.is_empty() => continue,
                                 None => gate[hq],
                             };
                             out[hq * hd + d] *= 1.0 / (1.0 + (-gl).exp());
@@ -283,11 +330,7 @@ impl<'a> CpuRef<'a> {
             let h = rmsnorm(&x, &vec_f32(g, w(ffn_norm)?), c.eps);
             let gg = matvec(g, w("ffn_gate")?, &h);
             let uu = matvec(g, w("ffn_up")?, &h);
-            let act: Vec<f32> = gg
-                .iter()
-                .zip(&uu)
-                .map(|(a, b)| a / (1.0 + (-a).exp()) * b)
-                .collect();
+            let act: Vec<f32> = gg.iter().zip(&uu).map(|(a, b)| if c.gelu { gelu(*a) } else { a / (1.0 + (-a).exp()) } * b).collect();
             let f = matvec(g, w("ffn_down")?, &act);
             let f = if c.sandwich {
                 rmsnorm(&f, &vec_f32(g, w("post_ffw_norm")?), c.eps)
@@ -297,10 +340,35 @@ impl<'a> CpuRef<'a> {
             for i in 0..e {
                 x[i] += f[i];
             }
+            if c.n_pl > 0 {
+                let npl = c.n_pl;
+                let mut pe = matvec(g, w("inp_gate")?, &x);
+                for i in 0..npl {
+                    pe[i] = gelu(pe[i]) * inp_pl[il * npl + i];
+                }
+                let pe2 = rmsnorm(
+                    &matvec(g, w("proj")?, &pe),
+                    &vec_f32(g, w("post_norm")?),
+                    c.eps,
+                );
+                for i in 0..e {
+                    x[i] += pe2[i];
+                }
+            }
+            if let Ok(ts) = w("layer_output_scale") {
+                let sc = vec_f32(g, ts)[0];
+                x.iter_mut().for_each(|v| *v *= sc);
+            }
         }
         let h = rmsnorm(&x, &nv("output_norm.weight")?, c.eps);
         let out = g.tensor("output.weight").unwrap_or(emb);
         self.pos += 1;
-        Ok(matvec(g, out, &h))
+        let mut logits = matvec(g, out, &h);
+        if c.softcap > 0.0 {
+            logits
+                .iter_mut()
+                .for_each(|v| *v = c.softcap * (*v / c.softcap).tanh());
+        }
+        Ok(logits)
     }
 }

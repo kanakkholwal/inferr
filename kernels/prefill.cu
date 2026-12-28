@@ -71,6 +71,10 @@ extern "C" __global__ void deq_f16(Mat m, u16* out) {
             const int hb = (q[128 + h * 32 + l0 + i] >> (2 * quad)) & 3;
             v[i] = c * (float)((nib | (hb << 4)) - 32);
         }
+    } else if (m.dtype == 1) {
+        // f16 weights (converted from f32/bf16 on upload): pass through
+        *(uint4*)(out + (size_t)row * m.K + b * 256 + e0) = *(const uint4*)((const u16*)m.q + (size_t)row * m.K + b * 256 + e0);
+        return;
     } else {
         const float* w = (const float*)m.q + (size_t)row * m.K + b * 256 + e0;
         for (int i = 0; i < 8; i++) v[i] = w[i];

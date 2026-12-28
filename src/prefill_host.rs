@@ -216,7 +216,10 @@ impl CudaModel {
                     Mixer::Attn {
                         wq, wk, wv, wg, wo, ..
                     } => {
-                        for m in [wq, wk, wv, wo] {
+                        for m in [wq, wo] {
+                            track(m);
+                        }
+                        for m in [wk, wv].into_iter().flatten() {
                             track(m);
                         }
                         if let Some(g) = wg {
@@ -555,11 +558,18 @@ impl CudaModel {
                     wo,
                     qn,
                     kn: knorm,
-                    kv,
+                    src,
                     swa,
+                    ..
                 } => {
-                    let kv = kv.borrow();
+                    // Gemma 4 (shared KV, two head dims) is not on the GEMM path yet: prefill() routes it to graphs
+                    let kv = self.kv_of(*src)?;
                     let (kc, vc, cap) = (&kv.kc, &kv.vc, &kv.cap);
+                    let (wk, wv, knorm) = (
+                        wk.as_ref().context("shared KV")?,
+                        wv.as_ref().context("shared KV")?,
+                        knorm.as_ref().context("shared KV")?,
+                    );
                     let (qd, kvd, hd) = (c.q_dim(), c.kv_dim(), c.head_dim);
                     let qw = if c.gate_in_q { 2 * qd } else { qd };
                     let stride = qw + 2 * kvd + if c.gate_in_q { 0 } else { c.n_head };

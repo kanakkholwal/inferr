@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 const SRC: &str = include_str!("../kernels/decode.cu");
-const DT_F32: i32 = 0;
+const DT_F16: i32 = 1;
 const DT_Q4K: i32 = 12;
 const DT_Q5K: i32 = 13;
 const DT_Q6K: i32 = 14;
@@ -70,6 +70,9 @@ struct Pro {
     nw: u64,
     xout: u64,
     eps: f32,
+    scale: f32,
+    mul: u64,
+    mul_stride: i32,
 }
 unsafe impl DeviceRepr for Pro {}
 
@@ -98,6 +101,9 @@ struct AttnP {
     nsplit: i32,
     nh: i32,
     nkv: i32,
+    scale: f32,
+    v_norm: i32,
+    kv_ro: i32,
 }
 unsafe impl DeviceRepr for AttnP {}
 
@@ -174,8 +180,22 @@ struct EmbedP {
     m: Mat,
     tok: u64,
     x: u64,
+    scale: f32,
 }
 unsafe impl DeviceRepr for EmbedP {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PleP {
+    proj: u64,
+    raw: u64,
+    pnw: u64,
+    out: u64,
+    n_layer: i32,
+    npl: i32,
+    eps_e: f32,
+}
+unsafe impl DeviceRepr for PleP {}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -257,13 +277,15 @@ enum Mixer {
     },
     Attn {
         wq: DMat,
-        wk: DMat,
-        wv: DMat,
+        /// None on KV-shared layers (Gemma 4), which read layer `src`'s cache
+        wk: Option<DMat>,
+        wv: Option<DMat>,
         wg: Option<DMat>,
         wo: DMat,
         qn: CudaSlice<f32>,
-        kn: CudaSlice<f32>,
-        kv: RefCell<Kv>,
+        kn: Option<CudaSlice<f32>>,
+        kv: Option<RefCell<Kv>>,
+        src: usize,
         swa: bool,
     },
     Gdn {
@@ -290,6 +312,8 @@ struct Kv {
     kc: CudaSlice<u16>,
     vc: CudaSlice<u16>,
     cap: i32,
+    /// elements per position (n_head_kv * head dim of this layer)
+    kvd: usize,
 }
 
 /// Host copy of the sequence state after `tokens` (prompt cache entry).
@@ -315,6 +339,9 @@ struct Layer {
     up: DMat,
     down: DMat,
     mixer: Mixer,
+    /// Gemma 4 per-layer input block: gelu(gate . x) * inp_pl -> proj -> post-norm, residual
+    ple: Option<(DMat, DMat, CudaSlice<f32>)>,
+    out_scale: f32,
 }
 
 /// One NVRTC build of decode.cu for a fixed tokens-per-step.
@@ -322,11 +349,15 @@ struct Kernels {
     _module: Arc<CudaModule>,
     nt: usize,
     matvec: HashMap<usize, CudaFunction>,
+    /// variants with f16 weights + gelu*mul epilogue (Gemma 4 only); separate to keep registers low
+    matvecx: HashMap<usize, (CudaFunction, u32)>,
     occ: HashMap<usize, u32>,
     prep: HashMap<usize, CudaFunction>,
     mmv: HashMap<usize, (CudaFunction, u32)>,
     conv: CudaFunction,
     attn: CudaFunction,
+    attn2: Option<CudaFunction>,
+    ple: Option<CudaFunction>,
     gdn_conv: CudaFunction,
     gdn_rec: CudaFunction,
     gdn_norm: CudaFunction,
@@ -360,6 +391,16 @@ pub struct CudaModel {
     out_norm: CudaSlice<f32>,
     inv_freq_full: CudaSlice<f32>,
     inv_freq_swa: CudaSlice<f32>,
+    pl_proj: Option<DMat>,
+    pl_norm: Option<CudaSlice<f32>>,
+    /// (file mapping, table byte offset, row bytes) of the per-layer embedding table
+    ple_map: Option<(memmap2::Mmap, usize, usize)>,
+    ple_raw: CudaSlice<u8>,
+    ple_host: RefCell<cudarc::driver::PinnedHostSlice<u8>>,
+    inp_pl: CudaSlice<f32>,
+    pl_projbuf: CudaSlice<f32>,
+    pebuf: CudaSlice<f32>,
+    pe2buf: CudaSlice<f32>,
     x: [CudaSlice<f32>; 2],
     fbuf: CudaSlice<f32>,
     obuf: CudaSlice<f32>,
@@ -493,15 +534,16 @@ impl CudaModel {
                     }
                 }
                 _ => {
+                    // f32 / bf16 matrices are stored as f16: half the bytes, and the matvec reads 16B vectors
                     let bytes: Vec<u8> = vec_f32(g, ti)
                         .iter()
-                        .flat_map(|f| f.to_le_bytes())
+                        .flat_map(|f| half::f16::from_f32(*f).to_le_bytes())
                         .collect();
                     let b = up(&bytes)?;
                     DMat {
                         mat: Mat {
                             q: ptr(&b, &stream),
-                            dtype: DT_F32,
+                            dtype: DT_F16,
                             ..base
                         },
                         _bufs: vec![b],
@@ -556,24 +598,45 @@ impl CudaModel {
                     } else {
                         KV_INIT.min(max_ctx)
                     };
-                    let n = cfg.kv_dim() * cap;
+                    let (hd, _) = cfg.attn_dims(swa);
+                    let kvd = cfg.n_head_kv * hd;
+                    let n = kvd * cap;
+                    let src = cfg.kv_src(il);
+                    let own = src == il;
                     Mixer::Attn {
                         wq: up_mat(w("attn_q")?, &mut vram)?,
-                        wk: up_mat(w("attn_k")?, &mut vram)?,
-                        wv: up_mat(w("attn_v")?, &mut vram)?,
-                        wg: if cfg.gate_in_q {
-                            None
+                        wk: if own {
+                            Some(up_mat(w("attn_k")?, &mut vram)?)
                         } else {
-                            Some(up_mat(w("attn_gate")?, &mut vram)?)
+                            None
+                        },
+                        wv: if own {
+                            Some(up_mat(w("attn_v")?, &mut vram)?)
+                        } else {
+                            None
+                        },
+                        wg: match w("attn_gate") {
+                            Ok(t) if !cfg.gate_in_q => Some(up_mat(t, &mut vram)?),
+                            _ => None,
                         },
                         wo: up_mat(w("attn_output")?, &mut vram)?,
                         qn: up_f32(w("attn_q_norm")?, &mut vram)?,
-                        kn: up_f32(w("attn_k_norm")?, &mut vram)?,
-                        kv: RefCell::new(Kv {
-                            kc: stream.alloc_zeros::<u16>(n)?,
-                            vc: stream.alloc_zeros::<u16>(n)?,
-                            cap: cap as i32,
-                        }),
+                        kn: if own {
+                            Some(up_f32(w("attn_k_norm")?, &mut vram)?)
+                        } else {
+                            None
+                        },
+                        kv: if own {
+                            Some(RefCell::new(Kv {
+                                kc: stream.alloc_zeros::<u16>(n)?,
+                                vc: stream.alloc_zeros::<u16>(n)?,
+                                cap: cap as i32,
+                                kvd,
+                            }))
+                        } else {
+                            None
+                        },
+                        src,
                         swa,
                     }
                 }
@@ -595,6 +658,18 @@ impl CudaModel {
                 up: up_mat(w("ffn_up")?, &mut vram)?,
                 down: up_mat(w("ffn_down")?, &mut vram)?,
                 mixer,
+                ple: if cfg.n_pl > 0 {
+                    Some((
+                        up_mat(w("inp_gate")?, &mut vram)?,
+                        up_mat(w("proj")?, &mut vram)?,
+                        up_f32(w("post_norm")?, &mut vram)?,
+                    ))
+                } else {
+                    None
+                },
+                out_scale: w("layer_output_scale")
+                    .map(|t| vec_f32(g, t)[0])
+                    .unwrap_or(0.0),
             });
         }
         let emb = up_mat(g.tensor("token_embd.weight")?, &mut vram)?;
@@ -604,13 +679,28 @@ impl CudaModel {
             Err(_) => None,
         };
         let hd = cfg.head_dim;
-        let nr = cfg.n_rot;
         let factors = g.tensor("rope_freqs.weight").ok().map(|t| vec_f32(g, t));
-        let inv = |base: f32, fac: Option<&[f32]>| -> Vec<f32> {
+        let inv = |base: f32, nr: usize, fac: Option<&[f32]>| -> Vec<f32> {
             (0..nr / 2)
                 .map(|i| base.powf(-2.0 * i as f32 / nr as f32) / fac.map_or(1.0, |f| f[i]))
                 .collect()
         };
+        let (_, nr_swa) = cfg.attn_dims(true);
+        // Gemma 4 per-layer embedding table stays in the file mapping; rows are uploaded per step
+        let npl = cfg.n_pl;
+        let (pl_proj, pl_norm, ple_map) = if npl > 0 {
+            let tab = g.tensor("per_layer_token_embd.weight")?;
+            let map = unsafe { memmap2::Mmap::map(&std::fs::File::open(&g.path)?)? };
+            let rb = tab.dtype.row_bytes(npl * cfg.n_layer);
+            (
+                Some(up_mat(g.tensor("per_layer_model_proj.weight")?, &mut vram)?),
+                Some(up_f32(g.tensor("per_layer_proj_norm.weight")?, &mut vram)?),
+                Some((map, g.data_start + tab.offset, rb)),
+            )
+        } else {
+            (None, None, None)
+        };
+        let ple_rb = ple_map.as_ref().map_or(0, |m| m.2);
         let nt = NT_MAX;
         let attn_w = if cfg.gate_in_q {
             2 * cfg.q_dim() + 2 * cfg.kv_dim()
@@ -622,8 +712,17 @@ impl CudaModel {
         let kmax = cfg.n_ff.max(e).max(cfg.q_dim()).max(cfg.gdn_v_dim());
         let z = |n: usize| stream.alloc_zeros::<f32>(n);
         let m = CudaModel {
-            inv_freq_full: stream.clone_htod(&inv(cfg.rope_base, factors.as_deref()))?,
-            inv_freq_swa: stream.clone_htod(&inv(cfg.rope_base_swa, None))?,
+            inv_freq_full: stream.clone_htod(&inv(cfg.rope_base, cfg.n_rot, factors.as_deref()))?,
+            inv_freq_swa: stream.clone_htod(&inv(cfg.rope_base_swa, nr_swa, None))?,
+            pl_proj,
+            pl_norm,
+            ple_raw: stream.alloc_zeros::<u8>((nt * ple_rb).max(1))?,
+            ple_host: RefCell::new(unsafe { ctx.alloc_pinned::<u8>((nt * ple_rb).max(1))? }),
+            ple_map,
+            inp_pl: z((nt * cfg.n_layer * npl).max(1))?,
+            pl_projbuf: z((nt * cfg.n_layer * npl).max(1))?,
+            pebuf: z((nt * npl).max(1))?,
+            pe2buf: z(nt * e)?,
             x: [z(nt * e)?, z(nt * e)?],
             fbuf: z(nt * e)?,
             obuf: z(nt * e)?,
@@ -674,10 +773,7 @@ impl CudaModel {
             return Ok(k.clone());
         }
         let c = &self.cfg;
-        let mut ks = vec![c.n_embd, c.n_ff, c.q_dim()];
-        if c.gdn_vheads > 0 {
-            ks.push(c.gdn_v_dim());
-        }
+        let mut ks = self.cfg_ks();
         ks.sort();
         ks.dedup();
         let mv_list: String = ks.iter().map(|k| format!("MV({k}) ")).collect();
@@ -693,6 +789,16 @@ impl CudaModel {
             c.n_rot,
             c.n_head / c.n_head_kv.max(1)
         );
+        let (hd2, nr2) = c.attn_dims(true);
+        let src = if hd2 != c.head_dim {
+            format!(
+                "#define HD2 {hd2}
+#define NROT2 {nr2}
+{src}"
+            )
+        } else {
+            src
+        };
         let key = hash(&format!("{}{src}", self.arch));
         let path = cache_dir().join(format!("{key:016x}.ptx"));
         let ptx = match std::fs::read_to_string(&path) {
@@ -711,6 +817,7 @@ impl CudaModel {
         };
         let module = self.ctx.load_module(ptx)?;
         let mut matvec = HashMap::new();
+        let mut matvecx = HashMap::new();
         let mut occ = HashMap::new();
         let mut prep = HashMap::new();
         let mut mmv = HashMap::new();
@@ -734,6 +841,17 @@ impl CudaModel {
                 }
                 occ.insert(k, o);
                 matvec.insert(k, f);
+                if c.n_pl > 0 {
+                    let fx = module.load_function(&format!("matvecx_{k}"))?;
+                    fx.set_attribute(
+                        sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        smem as i32,
+                    )?;
+                    let ox = fx
+                        .occupancy_max_active_blocks_per_multiprocessor(256, smem, None)?
+                        .max(1);
+                    matvecx.insert(k, (fx, ox));
+                }
             }
             if nt >= 8 {
                 let f = module.load_function(&format!("mmv_{k}"))?;
@@ -755,11 +873,34 @@ impl CudaModel {
         let k = Rc::new(Kernels {
             nt,
             matvec,
+            matvecx,
             occ,
             prep,
             mmv,
             conv: module.load_function("shortconv")?,
-            attn: module.load_function("attn")?,
+            attn: {
+                let f = module.load_function("attn")?;
+                f.set_attribute(
+                    sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    Self::attn_smem(c, nt, c.head_dim) as i32,
+                )?;
+                f
+            },
+            attn2: if c.attn_dims(true).0 != c.head_dim {
+                let f = module.load_function("attn2")?;
+                f.set_attribute(
+                    sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    Self::attn_smem(c, nt, c.attn_dims(true).0) as i32,
+                )?;
+                Some(f)
+            } else {
+                None
+            },
+            ple: if c.n_pl > 0 {
+                Some(module.load_function("ple_build")?)
+            } else {
+                None
+            },
             gdn_conv: module.load_function("gdn_conv")?,
             gdn_rec: module.load_function("gdn_rec")?,
             gdn_norm: module.load_function("gdn_norm")?,
@@ -791,11 +932,22 @@ impl CudaModel {
 
     fn cfg_ks(&self) -> Vec<usize> {
         let c = &self.cfg;
-        let mut ks = vec![c.n_embd, c.n_ff, c.q_dim()];
+        let mut ks = vec![c.n_embd, c.n_ff, c.q_dim(), c.n_head * c.attn_dims(true).0];
         if c.gdn_vheads > 0 {
             ks.push(c.gdn_v_dim());
         }
+        if c.n_pl > 0 {
+            ks.push(c.n_pl);
+        }
+        ks.sort();
+        ks.dedup();
         ks
+    }
+
+    /// Dynamic smem of attn_body<hd> (mirrors ATTN_SMEM in decode.cu).
+    fn attn_smem(c: &Config, nt: usize, hd: usize) -> usize {
+        let gqa = c.n_head / c.n_head_kv.max(1);
+        gqa * hd * 4 + 2 * nt * hd * 2 + 2 * 4 * gqa * 4 + 4 * gqa * hd * 4
     }
 
     fn mmv_smem(nt: usize, k: usize) -> usize {
@@ -812,6 +964,7 @@ impl CudaModel {
 
     /// One upload of (pos, commit, tokens) for a host-driven step.
     pub fn set_step(&self, pos: usize, commit: Option<usize>, toks: &[u32]) -> Result<()> {
+        self.upload_ple(toks)?;
         let mut h = self.ctl_host.borrow_mut();
         let hs = h.as_mut_slice()?;
         hs[CTL_POS] = pos as i32;
@@ -849,6 +1002,14 @@ impl CudaModel {
             };
         }
         Ok(())
+    }
+
+    /// KV cache owned by attention layer `il` (the source of KV-shared layers).
+    fn kv_of(&self, il: usize) -> Result<std::cell::Ref<'_, Kv>> {
+        match &self.layers[il].mixer {
+            Mixer::Attn { kv: Some(k), .. } => Ok(k.borrow()),
+            _ => bail!("layer {il} owns no KV cache"),
+        }
     }
 
     fn p<T>(&self, s: &CudaSlice<T>) -> u64 {
@@ -948,7 +1109,8 @@ impl CudaModel {
         } else {
             segs.iter().map(|s| s.m.rows).sum()
         };
-        if kn.nt >= mma_min() && kn.mmv.contains_key(&k) {
+        let f16 = segs.iter().any(|s| s.m.dtype == DT_F16);
+        if kn.nt >= mma_min() && kn.mmv.contains_key(&k) && !(f16 && kn.matvec.contains_key(&k)) {
             let (xq, xd, xs) = (self.p(&self.xq_g), self.p(&self.xd_g), self.p(&self.xs_g));
             let cfg = LaunchConfig {
                 grid_dim: (kn.nt as u32, 1, 1),
@@ -960,7 +1122,14 @@ impl CudaModel {
             let grid = (rows as u32 / 16).min(self.nsm * occ);
             let slot = self.desc_slot(segs)?;
             let sp = self.p(&self.desc_dev) + (slot * std::mem::size_of::<Seg>()) as u64;
-            let (nseg, gu) = (segs.len() as i32, gateup as i32);
+            let (nseg, gu) = (
+                segs.len() as i32,
+                if gateup {
+                    if self.cfg.gelu { 2 } else { 1 }
+                } else {
+                    0
+                },
+            );
             let cfg = LaunchConfig {
                 grid_dim: (grid, 1, 1),
                 block_dim: (256, 1, 1),
@@ -969,14 +1138,36 @@ impl CudaModel {
             return launch!(self, f, cfg, label; &xq, &xd, &xs, &sp, &nseg, &gu);
         }
         let smem = Self::mv_smem(kn.nt, k) as u32;
-        let f = kn
-            .matvec
-            .get(&k)
-            .with_context(|| format!("no matvec for K={k}"))?;
-        let grid = (rows as u32).div_ceil(8).min(self.nsm * kn.occ[&k]);
+        let ext = f16
+            || pro.mul != 0
+            || (gateup && self.cfg.gelu)
+            || pro.scale != 0.0
+            || (pro.mode == 1 && pro.nw == 0);
+        let (f, occ) = if ext {
+            let (f, o) = kn
+                .matvecx
+                .get(&k)
+                .with_context(|| format!("no matvecx for K={k}"))?;
+            (f, *o)
+        } else {
+            (
+                kn.matvec
+                    .get(&k)
+                    .with_context(|| format!("no matvec for K={k}"))?,
+                kn.occ[&k],
+            )
+        };
+        let grid = (rows as u32).div_ceil(8).min(self.nsm * occ);
         let slot = self.desc_slot(segs)?;
         let sp = self.p(&self.desc_dev) + (slot * std::mem::size_of::<Seg>()) as u64;
-        let (nseg, gu) = (segs.len() as i32, gateup as i32);
+        let (nseg, gu) = (
+            segs.len() as i32,
+            if gateup {
+                if self.cfg.gelu { 2 } else { 1 }
+            } else {
+                0
+            },
+        );
         if let Some(r) = self.rec.borrow_mut().as_mut() {
             r.push(Op {
                 ty: OP_MATVEC,
@@ -1023,25 +1214,67 @@ impl CudaModel {
                     m: self.emb.mat,
                     tok,
                     x,
+                    scale: c.embed_scale,
                 },
             )?;
+        }
+        let npl = c.n_pl;
+        if let (Some(plp), Some(pln), Some(fk)) = (&self.pl_proj, &self.pl_norm, kn.ple.as_ref()) {
+            // Gemma 4 per-layer inputs: projection of the scaled embedding + the uploaded table rows
+            let pro = Pro {
+                mode: 0,
+                input: self.p(&self.x[cur]),
+                ..Default::default()
+            };
+            self.matvec(
+                &kn,
+                pro,
+                &[self.seg(plp, self.p(&self.pl_projbuf), c.n_layer * npl)],
+                e,
+                false,
+                "ple_proj",
+            )?;
+            let pp = PleP {
+                proj: self.p(&self.pl_projbuf),
+                raw: self.p(&self.ple_raw),
+                pnw: self.p(pln),
+                out: self.p(&self.inp_pl),
+                n_layer: c.n_layer as i32,
+                npl: npl as i32,
+                eps_e: eps * e as f32,
+            };
+            let cfg = LaunchConfig {
+                grid_dim: (c.n_layer as u32, nt as u32, 1),
+                block_dim: (npl as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            launch!(self, fk, cfg, "ple_build"; &pp)?;
         }
         let proj = self.p(&self.proj);
         let pos = self.ctl_p(CTL_POS);
         let opt = |o: &Option<CudaSlice<f32>>| o.as_ref().map_or(0, |v| self.p(v));
+        // residual update still pending from the previous layer: (branch output, its post-norm, scale)
+        let pending = |il: usize| -> (u64, u64, f32) {
+            if il == 0 {
+                return (0, 0, 0.0);
+            }
+            let pl = &self.layers[il - 1];
+            match &pl.ple {
+                Some((_, _, post)) => (self.p(&self.pe2buf), self.p(post), pl.out_scale),
+                None => (self.p(&self.fbuf), opt(&pl.post_ffn_norm), 0.0),
+            }
+        };
         for (il, l) in self.layers.iter().enumerate() {
+            let (pf, ppw, psc) = pending(il);
             let pro = Pro {
                 mode: 1,
                 xres: self.p(&self.x[cur]),
-                f: if il > 0 { self.p(&self.fbuf) } else { 0 },
-                pw: if il > 0 {
-                    opt(&self.layers[il - 1].post_ffn_norm)
-                } else {
-                    0
-                },
+                f: pf,
+                pw: ppw,
                 nw: self.p(&l.attn_norm),
                 xout: self.p(&self.x[cur ^ 1]),
                 eps,
+                scale: psc,
                 ..Default::default()
             };
             cur ^= 1;
@@ -1216,19 +1449,24 @@ impl CudaModel {
                     wo,
                     qn,
                     kn: knorm,
-                    kv,
+                    src,
                     swa,
+                    ..
                 } => {
-                    let kv = kv.borrow();
-                    let (kc, vc, cap) = (&kv.kc, &kv.vc, &kv.cap);
-                    let (qd, kvd, hd) = (c.q_dim(), c.kv_dim(), c.head_dim);
+                    let skv = self.kv_of(*src)?;
+                    let (kc, vc, cap) = (&skv.kc, &skv.vc, skv.cap);
+                    let (hd, _) = c.attn_dims(*swa);
+                    let (qd, kvd) = (c.n_head * hd, c.n_head_kv * hd);
                     let qw = if c.gate_in_q { 2 * qd } else { qd };
-                    let stride = qw + 2 * kvd + if c.gate_in_q { 0 } else { c.n_head };
-                    let mut segs = vec![
-                        self.seg(wq, proj, stride),
-                        self.seg(wk, proj + (qw * 4) as u64, stride),
-                        self.seg(wv, proj + ((qw + kvd) * 4) as u64, stride),
-                    ];
+                    let own = wk.is_some();
+                    let stride = qw
+                        + if own { 2 * kvd } else { 0 }
+                        + if wg.is_some() { c.n_head } else { 0 };
+                    let mut segs = vec![self.seg(wq, proj, stride)];
+                    if let (Some(wk), Some(wv)) = (wk, wv) {
+                        segs.push(self.seg(wk, proj + (qw * 4) as u64, stride));
+                        segs.push(self.seg(wv, proj + ((qw + kvd) * 4) as u64, stride));
+                    }
                     if let Some(wg) = wg {
                         segs.push(self.seg(wg, proj + ((qw + 2 * kvd) * 4) as u64, stride));
                     }
@@ -1244,9 +1482,15 @@ impl CudaModel {
                         k_off: qw as i32,
                         v_off: (qw + kvd) as i32,
                         gate_off: (qw + 2 * kvd) as i32,
-                        gate_elem: c.gate_in_q as i32,
+                        gate_elem: if c.gate_in_q {
+                            1
+                        } else if wg.is_some() {
+                            0
+                        } else {
+                            -1
+                        },
                         qn: self.p(qn),
-                        kn: self.p(knorm),
+                        kn: knorm.as_ref().map_or(0, |k| self.p(k)),
                         inv_freq: if *swa {
                             self.p(&self.inv_freq_swa)
                         } else {
@@ -1254,7 +1498,7 @@ impl CudaModel {
                         },
                         kc: self.p(kc),
                         vc: self.p(vc),
-                        cap: *cap,
+                        cap,
                         window: if *swa { c.n_swa as i32 } else { 0 },
                         pos,
                         eps,
@@ -1264,20 +1508,21 @@ impl CudaModel {
                         nsplit: NSPLIT,
                         nh: c.n_head as i32,
                         nkv: c.n_head_kv as i32,
+                        scale: c.attn_scale,
+                        v_norm: c.v_norm as i32,
+                        kv_ro: (!own) as i32,
+                    };
+                    let f = if hd == c.head_dim {
+                        &kn.attn
+                    } else {
+                        kn.attn2.as_ref().context("attn2 not compiled")?
                     };
                     let cfg = LaunchConfig {
                         grid_dim: (c.n_head_kv as u32, NSPLIT as u32, nt as u32),
                         block_dim: (128, 1, 1),
-                        shared_mem_bytes: 0,
+                        shared_mem_bytes: Self::attn_smem(c, nt, hd) as u32,
                     };
-                    self.op(
-                        &kn.attn,
-                        cfg,
-                        "attn",
-                        OP_ATTN,
-                        c.n_head_kv as i32 * NSPLIT,
-                        a,
-                    )?;
+                    self.op(f, cfg, "attn", OP_ATTN, c.n_head_kv as i32 * NSPLIT, a)?;
                     let pro = Pro {
                         mode: 0,
                         input: self.p(&self.ybuf),
@@ -1330,6 +1575,43 @@ impl CudaModel {
                 false,
                 "down",
             )?;
+            if let Some((pg, pj, _)) = &l.ple {
+                // x2 = x1 + norm(ffn); pe = gelu(gate . x2) * inp_pl[il]; pe2 = proj . pe (residual next prologue)
+                let pro = Pro {
+                    mode: 1,
+                    xres: self.p(&self.x[cur]),
+                    f: self.p(&self.fbuf),
+                    pw: opt(&l.post_ffn_norm),
+                    nw: 0,
+                    xout: self.p(&self.x[cur ^ 1]),
+                    eps,
+                    mul: self.p(&self.inp_pl) + (il * npl * 4) as u64,
+                    mul_stride: (c.n_layer * npl) as i32,
+                    ..Default::default()
+                };
+                cur ^= 1;
+                self.matvec(
+                    &kn,
+                    pro,
+                    &[self.seg(pg, self.p(&self.pebuf), npl)],
+                    e,
+                    false,
+                    "ple_gate",
+                )?;
+                let pro = Pro {
+                    mode: 0,
+                    input: self.p(&self.pebuf),
+                    ..Default::default()
+                };
+                self.matvec(
+                    &kn,
+                    pro,
+                    &[self.seg(pj, self.p(&self.pe2buf), e)],
+                    npl,
+                    false,
+                    "ple_out",
+                )?;
+            }
         }
         // head: all tokens for verification, else only the last one through the nt=1 kernels
         let last = self.layers.last().unwrap();
@@ -1338,14 +1620,17 @@ impl CudaModel {
         } else {
             (self.kernels(1)?, nt - 1, 1)
         };
+        let _ = last;
+        let (pf, ppw, psc) = pending(self.layers.len());
         let pro = Pro {
             mode: 1,
             xres: self.p(&self.x[cur]) + (off * e * 4) as u64,
-            f: self.p(&self.fbuf) + (off * e * 4) as u64,
-            pw: opt(&last.post_ffn_norm),
+            f: pf + (off * e * 4) as u64,
+            pw: ppw,
             nw: self.p(&self.out_norm),
             xout: 0,
             eps,
+            scale: psc,
             ..Default::default()
         };
         let mut head = self.head.as_ref().unwrap_or(&self.emb).mat;
@@ -1474,7 +1759,12 @@ impl CudaModel {
         }
         let mut grew = false;
         for l in &self.layers {
-            if let Mixer::Attn { kv, swa: false, .. } = &l.mixer {
+            if let Mixer::Attn {
+                kv: Some(kv),
+                swa: false,
+                ..
+            } = &l.mixer
+            {
                 let mut kv = kv.borrow_mut();
                 if (kv.cap as usize) >= need {
                     continue;
@@ -1483,12 +1773,12 @@ impl CudaModel {
                     .next_power_of_two()
                     .max(2 * kv.cap as usize)
                     .min(self.max_ctx);
-                let n = self.cfg.kv_dim() * cap;
+                let n = kv.kvd * cap;
                 let (kc, vc) = (
                     self.stream.alloc_zeros::<u16>(n)?,
                     self.stream.alloc_zeros::<u16>(n)?,
                 );
-                let old = kv.cap as usize * self.cfg.kv_dim() * 2;
+                let old = kv.cap as usize * kv.kvd * 2;
                 unsafe {
                     cudarc::driver::result::memcpy_dtod_async(
                         self.p(&kc),
@@ -1504,10 +1794,12 @@ impl CudaModel {
                     )?;
                 }
                 self.stream.synchronize()?;
+                let kvd = kv.kvd;
                 *kv = Kv {
                     kc,
                     vc,
                     cap: cap as i32,
+                    kvd,
                 };
                 grew = true;
             }
@@ -1534,13 +1826,16 @@ impl CudaModel {
         };
         for l in &self.layers {
             match &l.mixer {
-                Mixer::Attn { kv, swa, .. } => {
+                Mixer::Attn {
+                    kv: Some(kv), swa, ..
+                } => {
                     let kv = kv.borrow();
                     let slots = if *swa { kv.cap as usize } else { len };
-                    let bytes = slots * self.cfg.kv_dim() * 2;
+                    let bytes = slots * kv.kvd * 2;
                     grab(self.p(&kv.kc), bytes)?;
                     grab(self.p(&kv.vc), bytes)?;
                 }
+                Mixer::Attn { kv: None, .. } => {}
                 Mixer::Conv { ring, .. } => grab(self.p(ring), ring.len() * 4)?,
                 Mixer::Gdn { ring, state, .. } => {
                     grab(self.p(ring), ring.len() * 4)?;
@@ -1566,11 +1861,12 @@ impl CudaModel {
         };
         for l in &self.layers {
             match &l.mixer {
-                Mixer::Attn { kv, .. } => {
+                Mixer::Attn { kv: Some(kv), .. } => {
                     let kv = kv.borrow();
                     put(self.p(&kv.kc))?;
                     put(self.p(&kv.vc))?;
                 }
+                Mixer::Attn { kv: None, .. } => {}
                 Mixer::Conv { ring, .. } => put(self.p(ring))?,
                 Mixer::Gdn { ring, state, .. } => {
                     put(self.p(ring))?;
@@ -1587,8 +1883,9 @@ impl CudaModel {
     pub fn model_bytes(&self) -> usize {
         let mut kvb = 0;
         for l in &self.layers {
-            if let Mixer::Attn { kv, .. } = &l.mixer {
-                kvb += kv.borrow().cap as usize * self.cfg.kv_dim() * 4;
+            if let Mixer::Attn { kv: Some(kv), .. } = &l.mixer {
+                let kv = kv.borrow();
+                kvb += kv.cap as usize * kv.kvd * 4;
             }
         }
         self.vram_bytes + kvb
@@ -1623,7 +1920,29 @@ impl CudaModel {
         self.set_commit(0)
     }
 
+    /// Uploads the per-layer embedding rows of `toks` (Gemma 4); a no-op for other models.
+    fn upload_ple(&self, toks: &[u32]) -> Result<()> {
+        let Some((map, off, rb)) = &self.ple_map else {
+            return Ok(());
+        };
+        let mut h = self.ple_host.borrow_mut();
+        let hs = h.as_mut_slice()?;
+        for (i, &t) in toks.iter().enumerate() {
+            let src = off + t as usize * rb;
+            hs[i * rb..(i + 1) * rb].copy_from_slice(&map[src..src + rb]);
+        }
+        unsafe {
+            cudarc::driver::result::memcpy_htod_async(
+                self.p(&self.ple_raw),
+                &hs[..toks.len() * rb],
+                self.stream.cu_stream(),
+            )?
+        };
+        Ok(())
+    }
+
     pub fn set_tokens(&self, toks: &[u32]) -> Result<()> {
+        self.upload_ple(toks)?;
         let v: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
         unsafe {
             cudarc::driver::result::memcpy_htod_async(
@@ -1681,7 +2000,10 @@ impl CudaModel {
     /// Leaves the first generated token in `tok`/`hist[pos0 + toks.len()]`.
     pub fn prefill(&self, toks: &[u32], pos0: usize, nt_max: usize) -> Result<()> {
         self.ensure_ctx(pos0 + toks.len() + NT_MAX)?;
-        if toks.len() > 2 * NT_MAX && std::env::var_os("INFERR_NO_GEMM").is_none() {
+        if toks.len() > 2 * NT_MAX
+            && self.cfg.n_pl == 0
+            && std::env::var_os("INFERR_NO_GEMM").is_none()
+        {
             return self.prefill_big(toks, pos0);
         }
         if pos0 == 0 {

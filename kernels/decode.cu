@@ -11,6 +11,7 @@ typedef unsigned long long u64;
 #define SBMAX 4
 #endif
 #define DT_F32 0
+#define DT_F16 1
 #define DT_Q4K 12
 #define DT_Q5K 13
 #define DT_Q6K 14
@@ -236,7 +237,26 @@ __device__ __forceinline__ void dot_q6k(const u8* const* qp, const u8* const* sc
     }
 }
 
-template <int K, int R>
+// f16 weights (Gemma 4 per-layer matrices): 8 halves per lane per 16B load. Only compiled into the
+// EXT matvec variant: in the shared kernel it raised registers and cost Qwen3.5 6% decode.
+__device__ __forceinline__ void dot_f16(const u8* q, int row, int K, const XQ& x, float* acc) {
+    const int lane = threadIdx.x & 31;
+    const signed char* xq = (const signed char*)x.q;
+    const u16* w = (const u16*)q + (size_t)row * K;
+    for (int i = lane * 8; i < K; i += 256) {
+        const uint4 wv = __ldg((const uint4*)(w + i));
+        const u32 ww[4] = {wv.x, wv.y, wv.z, wv.w};
+        for (int t = 0; t < NT; t++) {
+            const signed char* xr = xq + t * K + i;
+            float a = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; j++) a += h2f(ww[j] & 0xFFFF) * (float)xr[2 * j] + h2f(ww[j] >> 16) * (float)xr[2 * j + 1];
+            acc[t] += a * x.d[t * (K / 32) + i / 32];
+        }
+    }
+}
+
+template <int K, int R, bool EXT = false>
 __device__ __forceinline__ void dot_rows(int dtype, const Mat* const* m, const int* rows, const XQ& x, float (*acc)[NT]) {
     constexpr int nb = K / 256;
     if (dtype == DT_Q4K) {
@@ -257,6 +277,8 @@ __device__ __forceinline__ void dot_rows(int dtype, const Mat* const* m, const i
             qp[r] = m[r]->q + o * 192; scp[r] = m[r]->sc + o * 16; dp[r] = m[r]->d + o;
         }
         dot_q6k<K, R>(qp, scp, dp, x, acc);
+    } else if (EXT && dtype == DT_F16) {
+        if constexpr (EXT) for (int r = 0; r < R; r++) dot_f16(m[r]->q, rows[r], K, x, acc[r]);
     } else {
         const int lane = threadIdx.x & 31;
         const signed char* xq = (const signed char*)x.q;
@@ -280,7 +302,17 @@ struct Pro {
     const float* nw;    // pre-norm weight
     float* xout;        // updated residual (written by block 0)
     float eps;
+    float scale;        // RESNORM: residual multiplied after the update (0 = 1); Gemma layer_output_scale
+    const float* mul;   // epilogue: out = gelu(acc) * mul[t * mul_stride + row] (Gemma per-layer input gate)
+    int mul_stride;
 };
+
+// tanh via exp: tanhf inflated matvec registers enough to halve occupancy
+__device__ __forceinline__ float gelu_tanh(float x) {
+    const float u = 0.7978845608f * (x + 0.044715f * x * x * x);
+    return x - x / (1.f + __expf(2.f * u));
+}
+__device__ __forceinline__ float act_glu(float g, float u, int mode) { return (mode == 2 ? gelu_tanh(g) : g / (1.f + __expf(-g))) * u; }
 
 __device__ __forceinline__ void ld8(const float* p, float* v) {
     const float4 a = *(const float4*)p, b = *(const float4*)(p + 4);
@@ -289,7 +321,7 @@ __device__ __forceinline__ void ld8(const float* p, float* v) {
 
 // Builds the int8 matvec input in shared memory. One vectorized load pass into registers: every
 // block runs this before streaming weights, so its latency is paid on every launch.
-template <int K>
+template <int K, bool EXT = false>
 __device__ void prologue(const Pro& p, signed char* xq, float* xd, float* xs, float* red, int t0 = 0, int t1 = NT, bool wout = blockIdx.x == 0) {
     constexpr int CH = K / 8, PER = (CH + 255) / 256;
     const int tid = threadIdx.x;
@@ -323,6 +355,12 @@ __device__ void prologue(const Pro& p, signed char* xq, float* xd, float* xs, fl
 #pragma unroll
                         for (int k = 0; k < 8; k++) v[i][k] += f[i][k];
                     }
+                    if constexpr (EXT) {
+                        if (p.scale != 0.f) {
+#pragma unroll
+                            for (int k = 0; k < 8; k++) v[i][k] *= p.scale;
+                        }
+                    }
                     if (wout && p.xout) {
                         float* o = p.xout + t * K + c * 8;
                         *(float4*)o = make_float4(v[i][0], v[i][1], v[i][2], v[i][3]);
@@ -332,14 +370,17 @@ __device__ void prologue(const Pro& p, signed char* xq, float* xd, float* xs, fl
 #pragma unroll
                 for (int k = 0; k < 8; k++) ss += v[i][k] * v[i][k];
             }
-            const float rn = rsqrtf(block_sum(ss, red) / K + p.eps);
+            // nw == null (EXT only): the matvec reads the updated residual itself (Gemma per-layer gate)
+            if (!EXT || p.nw) {
+                const float rn = rsqrtf(block_sum(ss, red) / K + p.eps);
 #pragma unroll
-            for (int i = 0; i < PER; i++) {
-                const int c = tid + i * 256;
-                if (c < CH) {
-                    float w[8]; ld8(p.nw + c * 8, w);
+                for (int i = 0; i < PER; i++) {
+                    const int c = tid + i * 256;
+                    if (c < CH) {
+                        float w[8]; ld8(p.nw + c * 8, w);
 #pragma unroll
-                    for (int k = 0; k < 8; k++) v[i][k] *= rn * w[k];
+                        for (int k = 0; k < 8; k++) v[i][k] *= rn * w[k];
+                    }
                 }
             }
         } else {
@@ -400,7 +441,8 @@ __device__ __forceinline__ void prefetch_row(const Mat& m, int row) {
 }
 
 // bid/nblk: (virtual) block index and count, so the megakernel can run this on a persistent grid.
-template <int K>
+// EXT: Gemma 4 extras (f16 weights, gelu*mul epilogue) in a separate instantiation.
+template <int K, bool EXT = false>
 __device__ void matvec_impl(const Pro& p, const Seg* s, int nseg, int gateup, int bid, int nblk, signed char* smem) {
     __shared__ float red[32];
     signed char* xq = smem;
@@ -420,7 +462,7 @@ __device__ void matvec_impl(const Pro& p, const Seg* s, int nseg, int gateup, in
     }
 #endif
 #ifndef NOPRO
-    prologue<K>(p, xq, xd, xs, red, 0, NT, bid == 0);
+    prologue<K, EXT>(p, xq, xd, xs, red, 0, NT, bid == 0);
     __syncthreads();
 #endif
     const XQ x = {(const int*)xq, xd, xs};
@@ -434,12 +476,15 @@ __device__ void matvec_impl(const Pro& p, const Seg* s, int nseg, int gateup, in
             float acc[2][NT] = {};
             const Mat* m[2] = {&s[0].m, &s[1].m};
             const int rows[2] = {r, r};
-            if (s[0].m.dtype == s[1].m.dtype) dot_rows<K, 2>(s[0].m.dtype, m, rows, x, acc);
-            else { dot_rows<K, 1>(s[0].m.dtype, m, rows, x, acc); dot_rows<K, 1>(s[1].m.dtype, m + 1, rows, x, acc + 1); }
+            if (s[0].m.dtype == s[1].m.dtype) dot_rows<K, 2, EXT>(s[0].m.dtype, m, rows, x, acc);
+            else { dot_rows<K, 1, EXT>(s[0].m.dtype, m, rows, x, acc); dot_rows<K, 1, EXT>(s[1].m.dtype, m + 1, rows, x, acc + 1); }
 #pragma unroll
             for (int t = 0; t < NT; t++) {
                 const float g = warp_sum(acc[0][t]), u = warp_sum(acc[1][t]);
-                if (lane == 0) s[0].out[t * s[0].out_stride + r] = g / (1.f + __expf(-g)) * u;
+                float o;
+                if constexpr (EXT) o = act_glu(g, u, gateup);
+                else o = g / (1.f + __expf(-g)) * u;
+                if (lane == 0) s[0].out[t * s[0].out_stride + r] = o;
             }
         }
         return;
@@ -457,13 +502,14 @@ __device__ void matvec_impl(const Pro& p, const Seg* s, int nseg, int gateup, in
             same = same && sg[k]->m.dtype == sg[0]->m.dtype;
         }
         float acc[ROWS][NT] = {};
-        if (same) dot_rows<K, ROWS>(sg[0]->m.dtype, m, lr, x, acc);
-        else for (int k = 0; k < n; k++) dot_rows<K, 1>(sg[k]->m.dtype, m + k, lr + k, x, acc + k);
+        if (same) dot_rows<K, ROWS, EXT>(sg[0]->m.dtype, m, lr, x, acc);
+        else for (int k = 0; k < n; k++) dot_rows<K, 1, EXT>(sg[k]->m.dtype, m + k, lr + k, x, acc + k);
 #pragma unroll
         for (int k = 0; k < ROWS; k++) {
 #pragma unroll
             for (int t = 0; t < NT; t++) {
-                const float v = warp_sum(acc[k][t]);
+                float v = warp_sum(acc[k][t]);
+                if constexpr (EXT) { if (p.mul) v = gelu_tanh(v) * p.mul[t * p.mul_stride + r + k]; }
                 if (lane == 0 && k < n) sg[k]->out[t * sg[k]->out_stride + lr[k]] = v;
             }
         }
@@ -472,7 +518,7 @@ __device__ void matvec_impl(const Pro& p, const Seg* s, int nseg, int gateup, in
 
 // Segment descriptors live in a device table: a by-value array indexed at runtime is copied to
 // per-thread local memory.
-#define MV(KK)     extern "C" __global__ void __launch_bounds__(256) matvec_##KK(Pro p, const Seg* __restrict__ s, int nseg, int gateup) {         extern __shared__ int4 smem4[];         matvec_impl<KK>(p, s, nseg, gateup, blockIdx.x, gridDim.x, (signed char*)smem4);     }
+#define MV(KK)     extern "C" __global__ void __launch_bounds__(256) matvec_##KK(Pro p, const Seg* __restrict__ s, int nseg, int gateup) {         extern __shared__ int4 smem4[];         matvec_impl<KK>(p, s, nseg, gateup, blockIdx.x, gridDim.x, (signed char*)smem4);     }     extern "C" __global__ void __launch_bounds__(256) matvecx_##KK(Pro p, const Seg* __restrict__ s, int nseg, int gateup) {         extern __shared__ int4 smem4[];         matvec_impl<KK, true>(p, s, nseg, gateup, blockIdx.x, gridDim.x, (signed char*)smem4);     }
 MV_LIST
 
 
@@ -697,7 +743,7 @@ __device__ void mmv_impl(const signed char* xq, const float* xdg, const float* x
             float v = 0.f, u = 0.f;
 #pragma unroll
             for (int w = 0; w < 8; w++) { v += red[0][w][r][t]; if (gateup) u += red[1][w][r][t]; }
-            if (gateup) v = v / (1.f + __expf(-v)) * u;
+            if (gateup) v = act_glu(v, u, gateup);
             sg->out[t * sg->out_stride + lr + r] = v;
         }
         __syncthreads();
@@ -759,71 +805,91 @@ struct AttnP {
     int* counter;                   // [NT][nkv], zero between launches
     float* out;                     // [NT][nh*HD], gated
     int nsplit; int nh; int nkv;
+    float scale;                    // logit scale (Gemma 4: 1.0)
+    int v_norm;                     // weightless RMS norm on V (Gemma 4)
+    int kv_ro;                      // KV-shared layer: no own K/V, read every position from `kc/vc`
 };
 
-#define DPL (HD / 32)
 #ifndef NROT
 #define NROT HD
 #endif
 
+// Shared memory bytes of attn_body<HD_> (dynamic: head dim 512 with 16 tokens exceeds 48 KB).
+#define ATTN_SMEM(HD_) ((GQA * (HD_) * 4) + 2 * (NT * (HD_) * 2) + 2 * (4 * GQA * 4) + (4 * GQA * (HD_) * 4))
+
 // lane holds dims lane*DPL ..; NEOX pairs (i, i+NROT/2) for i < NROT/2 sit in lanes l and l ^ (NROT/2/DPL).
+template <int HD_, int NROT_>
 __device__ __forceinline__ void norm_rope(float* v, const float* nw, const float* inv_freq, int pos, float eps) {
+    constexpr int DPL_ = HD_ / 32;
     const int lane = threadIdx.x & 31;
     float ss = 0.f;
 #pragma unroll
-    for (int i = 0; i < DPL; i++) ss += v[i] * v[i];
-    const float rn = rsqrtf(warp_sum(ss) / HD + eps);
+    for (int i = 0; i < DPL_; i++) ss += v[i] * v[i];
+    const float rn = rsqrtf(warp_sum(ss) / HD_ + eps);
 #pragma unroll
-    for (int i = 0; i < DPL; i++) v[i] *= rn * nw[lane * DPL + i];
-    constexpr int xo = NROT / 2 / DPL;
+    for (int i = 0; i < DPL_; i++) v[i] *= rn * nw[lane * DPL_ + i];
+    constexpr int xo = NROT_ / 2 / DPL_;
 #pragma unroll
-    for (int i = 0; i < DPL; i++) {
+    for (int i = 0; i < DPL_; i++) {
         const float other = __shfl_xor_sync(0xffffffffu, v[i], xo);
-        const int d = lane * DPL + i;
-        if (d < NROT) {
+        const int d = lane * DPL_ + i;
+        if (d < NROT_) {
             float s, c;
-            sincosf((float)pos * inv_freq[d & (NROT / 2 - 1)], &s, &c);
-            v[i] = d < NROT / 2 ? v[i] * c - other * s : other * s + v[i] * c;
+            sincosf((float)pos * inv_freq[d & (NROT_ / 2 - 1)], &s, &c);
+            v[i] = d < NROT_ / 2 ? v[i] * c - other * s : other * s + v[i] * c;
         }
     }
 }
 
 // Uses warps 0-3; extra warps (megakernel blocks of 256) only join the barriers.
-__device__ void attn_body(const AttnP& a, int kh, int s, int t) {
-    __shared__ float qs[GQA][HD];
-    __shared__ u16 kn_s[NT][HD], vn_s[NT][HD];
-    __shared__ float wm[4][GQA], wl[4][GQA], wacc[4][GQA][HD];
+template <int HD_, int NROT_>
+__device__ void attn_body(const AttnP& a, int kh, int s, int t, char* sm) {
+    constexpr int DPL_ = HD_ / 32;
+    float (*qs)[HD_] = (float (*)[HD_])sm;
+    u16 (*kn_s)[HD_] = (u16 (*)[HD_])(sm + GQA * HD_ * 4);
+    u16 (*vn_s)[HD_] = (u16 (*)[HD_])(sm + GQA * HD_ * 4 + NT * HD_ * 2);
+    float (*wm)[GQA] = (float (*)[GQA])(sm + GQA * HD_ * 4 + 2 * NT * HD_ * 2);
+    float (*wl)[GQA] = (float (*)[GQA])(sm + GQA * HD_ * 4 + 2 * NT * HD_ * 2 + 4 * GQA * 4);
+    float (*wacc)[GQA][HD_] = (float (*)[GQA][HD_])(sm + GQA * HD_ * 4 + 2 * NT * HD_ * 2 + 2 * 4 * GQA * 4);
     __shared__ int last;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const bool aw = warp < 4;
     const int pos0 = *a.pos, P = pos0 + t;
     const float* base = a.qkv;
     __syncthreads();   // previous body's smem reads are done (megakernel loops this body)
-    for (int tt = warp; aw && tt <= t; tt += 4) {
+    for (int tt = warp; aw && !a.kv_ro && tt <= t; tt += 4) {
         const float* row = base + (size_t)tt * a.stride;
-        float k[DPL], v[DPL];
+        float k[DPL_], v[DPL_];
 #pragma unroll
-        for (int i = 0; i < DPL; i++) {
-            k[i] = row[a.k_off + kh * HD + lane * DPL + i];
-            v[i] = row[a.v_off + kh * HD + lane * DPL + i];
+        for (int i = 0; i < DPL_; i++) {
+            k[i] = row[a.k_off + kh * HD_ + lane * DPL_ + i];
+            v[i] = row[a.v_off + kh * HD_ + lane * DPL_ + i];
         }
-        norm_rope(k, a.kn, a.inv_freq, pos0 + tt, a.eps);
+        norm_rope<HD_, NROT_>(k, a.kn, a.inv_freq, pos0 + tt, a.eps);
+        if (a.v_norm) {
+            float ss = 0.f;
 #pragma unroll
-        for (int i = 0; i < DPL; i++) { kn_s[tt][lane * DPL + i] = f2h(k[i]); vn_s[tt][lane * DPL + i] = f2h(v[i]); }
+            for (int i = 0; i < DPL_; i++) ss += v[i] * v[i];
+            const float rn = rsqrtf(warp_sum(ss) / HD_ + a.eps);
+#pragma unroll
+            for (int i = 0; i < DPL_; i++) v[i] *= rn;
+        }
+#pragma unroll
+        for (int i = 0; i < DPL_; i++) { kn_s[tt][lane * DPL_ + i] = f2h(k[i]); vn_s[tt][lane * DPL_ + i] = f2h(v[i]); }
         if (s == 0 && tt == t) {
-            const size_t o = ((size_t)(P % a.cap) * a.nkv + kh) * HD + lane * DPL;
+            const size_t o = ((size_t)(P % a.cap) * a.nkv + kh) * HD_ + lane * DPL_;
 #pragma unroll
-            for (int i = 0; i < DPL; i++) { a.kc[o + i] = f2h(k[i]); a.vc[o + i] = f2h(v[i]); }
+            for (int i = 0; i < DPL_; i++) { a.kc[o + i] = f2h(k[i]); a.vc[o + i] = f2h(v[i]); }
         }
     }
     for (int g = warp; aw && g < GQA; g += 4) {
         const float* row = base + (size_t)t * a.stride + (kh * GQA + g) * a.q_hs;
-        float q[DPL];
+        float q[DPL_];
 #pragma unroll
-        for (int i = 0; i < DPL; i++) q[i] = row[lane * DPL + i];
-        norm_rope(q, a.qn, a.inv_freq, P, a.eps);
+        for (int i = 0; i < DPL_; i++) q[i] = row[lane * DPL_ + i];
+        norm_rope<HD_, NROT_>(q, a.qn, a.inv_freq, P, a.eps);
 #pragma unroll
-        for (int i = 0; i < DPL; i++) qs[g][lane * DPL + i] = q[i];
+        for (int i = 0; i < DPL_; i++) qs[g][lane * DPL_ + i] = q[i];
     }
     __syncthreads();
 
@@ -831,41 +897,41 @@ __device__ void attn_body(const AttnP& a, int kh, int s, int t) {
     const int n = P - lo + 1;
     const int chunk = (n + a.nsplit - 1) / a.nsplit;
     const int pa = lo + s * chunk, pb = min(P + 1, pa + chunk);
-    const float scale = rsqrtf((float)HD);
-    float m[GQA], l[GQA], acc[GQA][DPL];
+    const float scale = a.scale > 0.f ? a.scale : rsqrtf((float)HD_);
+    float m[GQA], l[GQA], acc[GQA][DPL_];
 #pragma unroll
     for (int g = 0; g < GQA; g++) {
         m[g] = -1e30f; l[g] = 0.f;
 #pragma unroll
-        for (int i = 0; i < DPL; i++) acc[g][i] = 0.f;
+        for (int i = 0; i < DPL_; i++) acc[g][i] = 0.f;
     }
     for (int p = pa + warp; aw && p < pb; p += 4) {
-        float k[DPL], v[DPL];
+        float k[DPL_], v[DPL_];
         const u16* kp;
         const u16* vp;
-        if (p >= pos0) { kp = kn_s[p - pos0] + lane * DPL; vp = vn_s[p - pos0] + lane * DPL; }
+        if (p >= pos0 && !a.kv_ro) { kp = kn_s[p - pos0] + lane * DPL_; vp = vn_s[p - pos0] + lane * DPL_; }
         else {
-            const size_t o = ((size_t)(p % a.cap) * a.nkv + kh) * HD + lane * DPL;
+            const size_t o = ((size_t)(p % a.cap) * a.nkv + kh) * HD_ + lane * DPL_;
             kp = a.kc + o; vp = a.vc + o;
         }
 #pragma unroll
-        for (int i = 0; i < DPL; i += 4) {
+        for (int i = 0; i < DPL_; i += 4) {
             const uint2 kr = *(const uint2*)(kp + i), vr = *(const uint2*)(vp + i);
             k[i] = h2f(kr.x & 0xFFFF); k[i + 1] = h2f(kr.x >> 16); k[i + 2] = h2f(kr.y & 0xFFFF); k[i + 3] = h2f(kr.y >> 16);
             v[i] = h2f(vr.x & 0xFFFF); v[i + 1] = h2f(vr.x >> 16); v[i + 2] = h2f(vr.y & 0xFFFF); v[i + 3] = h2f(vr.y >> 16);
         }
 #pragma unroll
         for (int g = 0; g < GQA; g++) {
-            const float* q = qs[g] + lane * DPL;
+            const float* q = qs[g] + lane * DPL_;
             float d = 0.f;
 #pragma unroll
-            for (int i = 0; i < DPL; i++) d += q[i] * k[i];
+            for (int i = 0; i < DPL_; i++) d += q[i] * k[i];
             const float sc = warp_sum(d) * scale;
             const float mn = fmaxf(m[g], sc);
             const float corr = __expf(m[g] - mn), e = __expf(sc - mn);
             l[g] = l[g] * corr + e;
 #pragma unroll
-            for (int i = 0; i < DPL; i++) acc[g][i] = acc[g][i] * corr + e * v[i];
+            for (int i = 0; i < DPL_; i++) acc[g][i] = acc[g][i] * corr + e * v[i];
             m[g] = mn;
         }
     }
@@ -873,16 +939,16 @@ __device__ void attn_body(const AttnP& a, int kh, int s, int t) {
     for (int g = 0; aw && g < GQA; g++) {
         if (lane == 0) { wm[warp][g] = m[g]; wl[warp][g] = l[g]; }
 #pragma unroll
-        for (int i = 0; i < DPL; i++) wacc[warp][g][lane * DPL + i] = acc[g][i];
+        for (int i = 0; i < DPL_; i++) wacc[warp][g][lane * DPL_ + i] = acc[g][i];
     }
     __syncthreads();
     for (int g = 0; g < GQA; g++) {
         float M = -1e30f;
         for (int w = 0; w < 4; w++) M = fmaxf(M, wm[w][g]);
-        for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+        for (int d = threadIdx.x; d < HD_; d += blockDim.x) {
             float L = 0.f, A = 0.f;
             for (int w = 0; w < 4; w++) { const float e = __expf(wm[w][g] - M); L += wl[w][g] * e; A += wacc[w][g][d] * e; }
-            float* pp = a.part + (((size_t)t * a.nh + kh * GQA + g) * a.nsplit + s) * (HD + 2);
+            float* pp = a.part + (((size_t)t * a.nh + kh * GQA + g) * a.nsplit + s) * (HD_ + 2);
             pp[2 + d] = A;
             if (d == 0) { pp[0] = M; pp[1] = L; }
         }
@@ -896,25 +962,36 @@ __device__ void attn_body(const AttnP& a, int kh, int s, int t) {
     __threadfence();
     for (int g = 0; g < GQA; g++) {
         const int hq = kh * GQA + g;
-        const float* pp = a.part + ((size_t)t * a.nh + hq) * a.nsplit * (HD + 2);
+        const float* pp = a.part + ((size_t)t * a.nh + hq) * a.nsplit * (HD_ + 2);
         float M = -1e30f;
-        for (int sp = 0; sp < a.nsplit; sp++) M = fmaxf(M, __ldcg(pp + sp * (HD + 2)));
-        for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+        for (int sp = 0; sp < a.nsplit; sp++) M = fmaxf(M, __ldcg(pp + sp * (HD_ + 2)));
+        for (int d = threadIdx.x; d < HD_; d += blockDim.x) {
             float L = 0.f, A = 0.f;
             for (int sp = 0; sp < a.nsplit; sp++) {
-                const float e = __expf(__ldcg(pp + sp * (HD + 2)) - M);
-                L += __ldcg(pp + sp * (HD + 2) + 1) * e;
-                A += __ldcg(pp + sp * (HD + 2) + 2 + d) * e;
+                const float e = __expf(__ldcg(pp + sp * (HD_ + 2)) - M);
+                L += __ldcg(pp + sp * (HD_ + 2) + 1) * e;
+                A += __ldcg(pp + sp * (HD_ + 2) + 2 + d) * e;
             }
             const float* row = base + (size_t)t * a.stride;
-            const float gl = a.gate_elem ? row[hq * a.q_hs + HD + d] : row[a.gate_off + hq];
-            a.out[(size_t)t * a.nh * HD + hq * HD + d] = A / L / (1.f + __expf(-gl));
+            // gate_elem: 1 per element (Qwen3.5), 0 per head (LFM3), -1 none (Gemma 4)
+            const float gl = a.gate_elem > 0 ? row[hq * a.q_hs + HD_ + d] : a.gate_elem == 0 ? row[a.gate_off + hq] : 0.f;
+            a.out[(size_t)t * a.nh * HD_ + hq * HD_ + d] = a.gate_elem < 0 ? A / L : A / L / (1.f + __expf(-gl));
         }
     }
     if (threadIdx.x == 0) a.counter[t * a.nkv + kh] = 0;
 }
 
-extern "C" __global__ void __launch_bounds__(128) attn(AttnP a) { attn_body(a, blockIdx.x, blockIdx.y, blockIdx.z); }
+extern "C" __global__ void __launch_bounds__(128) attn(AttnP a) {
+    extern __shared__ __align__(16) char attn_sm[];
+    attn_body<HD, NROT>(a, blockIdx.x, blockIdx.y, blockIdx.z, attn_sm);
+}
+#ifdef HD2
+// second attention shape (Gemma 4 sliding-window layers: head dim 256 next to 512)
+extern "C" __global__ void __launch_bounds__(128) attn2(AttnP a) {
+    extern __shared__ __align__(16) char attn_sm[];
+    attn_body<HD2, NROT2>(a, blockIdx.x, blockIdx.y, blockIdx.z, attn_sm);
+}
+#endif
 
 // ---- gated delta net (Qwen3.5 linear attention) ----
 // Conv over the qkv projection (kernel GDN_L) with a pos-indexed ring of raw inputs, then SiLU.
@@ -1033,8 +1110,21 @@ __device__ void gdn_norm_body(const GNormP& g, int hv, int t) {
 
 extern "C" __global__ void gdn_norm(GNormP g) { gdn_norm_body(g, blockIdx.x, blockIdx.y); }
 
+// One value j (0..255) of a Q5_K superblock.
+__device__ __forceinline__ float q5k_elem(const u8* blk, int j) {
+    const int g = j >> 6, w = j & 63, hi = w >= 32, l = w & 31, sub = 2 * g + hi;
+    const u8* sc = blk + 4;
+    int s, mn;
+    if (sub < 4) { s = sc[sub] & 63; mn = sc[sub + 4] & 63; }
+    else { s = (sc[sub + 4] & 0xF) | ((sc[sub - 4] >> 6) << 4); mn = (sc[sub + 4] >> 4) | ((sc[sub] >> 6) << 4); }
+    const u8 qb = blk[48 + g * 32 + l];
+    const int q = (hi ? qb >> 4 : qb & 15) | (((blk[16 + l] >> sub) & 1) << 4);
+    return h2f(*(const u16*)blk) * s * q - h2f(*(const u16*)(blk + 2)) * mn;
+}
+
 __device__ float deq(const Mat& m, int row, int i) {
     const int nb = m.K >> 8, b = i >> 8, j = i & 255;
+    if (m.dtype == DT_Q5K) return q5k_elem(m.q + ((size_t)row * nb + b) * 176, j);
     if (m.dtype == DT_Q4K) {
         const u8* blk = m.q + ((size_t)row * nb + b) * 144;
         const int g = j >> 6, w = j & 63, hi = w >= 32, l = w & 31, sub = 2 * g + hi;
@@ -1059,11 +1149,25 @@ __device__ float deq(const Mat& m, int row, int i) {
     return ((const float*)m.q)[(size_t)row * m.K + i];
 }
 
-struct EmbedP { Mat m; const int* tok; float* x; };
+struct EmbedP { Mat m; const int* tok; float* x; float scale; };
 
 __device__ void embed_body(const EmbedP& e, int t) {
     const int id = e.tok[t];
-    for (int i = threadIdx.x; i < e.m.K; i += blockDim.x) e.x[(size_t)t * e.m.K + i] = deq(e.m, id, i);
+    for (int i = threadIdx.x; i < e.m.K; i += blockDim.x) e.x[(size_t)t * e.m.K + i] = deq(e.m, id, i) * e.scale;
+}
+
+// Gemma 4 per-layer inputs for (layer, token): rmsnorm(projection slice) * w / sqrt2 plus the token's
+// per-layer embedding row (Q5_K, one superblock per layer, uploaded by the host) * sqrt(npl) / sqrt2.
+struct PleP { const float* proj; const u8* raw; const float* pnw; float* out; int n_layer; int npl; float eps_e; };
+
+extern "C" __global__ void ple_build(PleP p) {
+    __shared__ float red[32];
+    const int l = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    const size_t o = ((size_t)t * p.n_layer + l) * p.npl + i;
+    const float v = p.proj[o];
+    const float r = rsqrtf(block_sum(v * v, red) / p.npl + p.eps_e);
+    const float tab = q5k_elem(p.raw + ((size_t)t * p.n_layer + l) * 176, i);
+    p.out[o] = (v * r * p.pnw[i] + tab * sqrtf((float)p.npl)) * 0.70710678f;
 }
 
 extern "C" __global__ void embed(EmbedP e) { embed_body(e, blockIdx.x); }
@@ -1200,7 +1304,7 @@ extern "C" __global__ void __launch_bounds__(256, MK_MINB) mk(const Op* __restri
         }
         case OP_ATTN: {
             const AttnP& a = *(const AttnP*)op.blob;
-            for (int vb = bid; vb < op.nvb; vb += nblk) attn_body(a, vb % a.nkv, vb / a.nkv, 0);
+            for (int vb = bid; vb < op.nvb; vb += nblk) attn_body<HD, NROT>(a, vb % a.nkv, vb / a.nkv, 0, (char*)mk_smem);
             break;
         }
         case OP_GREC: {

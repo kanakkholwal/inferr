@@ -59,7 +59,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(m: CudaModel, tok: &Tokenizer) -> Result<Self> {
         let mut stops: Vec<u32> = tok.eos.into_iter().collect();
-        for s in ["<|im_end|>", "<|endoftext|>", "<|end|>"] {
+        for s in ["<|im_end|>", "<|endoftext|>", "<|end|>", "<turn|>"] {
             if let Some(id) = tok.token_id(s) {
                 stops.push(id);
             }
@@ -98,41 +98,17 @@ impl Engine {
     /// Rendered messages without the generation opener; a prefix of `chat_prompt` for the same
     /// messages, so its token count marks a cacheable boundary (e.g. end of the system message).
     pub fn chat_head(&self, msgs: &[(String, String)], thinking: bool) -> String {
-        let s = self.chat_prompt(msgs, thinking);
-        let opener = s
-            .rfind(
-                "<|im_start|>assistant
-",
-            )
-            .unwrap_or(s.len());
-        s[..opener].to_string()
+        self.render(msgs, thinking).0
     }
 
-    /// ChatML-style prompt for the supported model families.
+    /// Chat prompt for the supported model families (ChatML for LFM3/Qwen3.5, turns for Gemma 4).
     pub fn chat_prompt(&self, msgs: &[(String, String)], thinking: bool) -> String {
-        let mut s = String::new();
-        if self.m.cfg.arch == Arch::Lfm3 {
-            s.push_str("<|startoftext|>");
-        }
-        // Each family's generation-prompt opener; history assistant turns repeat it (empty think
-        // block included) so the next request's prompt extends the cached tokens and skips re-prefill.
-        let opener = match (self.m.cfg.arch, thinking) {
-            (Arch::Qwen35, false) => "<think>\n\n</think>\n\n",
-            (Arch::Lfm3, false) => "<think></think>",
-            (Arch::Lfm3, true) => "<think>",
-            (Arch::Qwen35, true) => "",
-        };
-        for (role, content) in msgs {
-            let pre = if role == "assistant" && !thinking {
-                opener
-            } else {
-                ""
-            };
-            s.push_str(&format!("<|im_start|>{role}\n{pre}{content}<|im_end|>\n"));
-        }
-        s.push_str("<|im_start|>assistant\n");
-        s.push_str(opener);
-        s
+        let (head, opener) = self.render(msgs, thinking);
+        head + &opener
+    }
+
+    fn render(&self, msgs: &[(String, String)], thinking: bool) -> (String, String) {
+        chat_template(self.m.cfg.arch, msgs, thinking)
     }
 
     fn cache_put(&mut self, snap: Snapshot) {
@@ -210,14 +186,18 @@ impl Engine {
         }
         st.reused_tokens = start;
         // snapshot at caller boundaries and at the end of the bulk (GEMM) part of long prompts
-        let mut points: Vec<usize> = p
-            .cache_points
-            .iter()
-            .copied()
-            .filter(|&b| b > start && b + NT_MAX <= prompt.len())
-            .collect();
+        // Gemma 4 has no GEMM prefill yet, which snapshots need
+        let mut points: Vec<usize> = if self.m.cfg.n_pl > 0 {
+            vec![]
+        } else {
+            p.cache_points
+                .iter()
+                .copied()
+                .filter(|&b| b > start && b + NT_MAX <= prompt.len())
+                .collect()
+        };
         let bulk_end = prompt.len() - NT_MAX.min(prompt.len());
-        if bulk_end > start + 2 * NT_MAX {
+        if bulk_end > start + 2 * NT_MAX && self.m.cfg.n_pl == 0 {
             points.push(bulk_end);
         }
         points.sort();
@@ -235,10 +215,11 @@ impl Engine {
         let mut pos = prompt.len();
         let mut rng = p.seed;
         let greedy = p.temperature <= 0.0;
+        let softcap = m.cfg.softcap;
         let mut last = if greedy {
             m.read_hist(pos, pos + 1)?[0]
         } else {
-            sample(&m.read_logits(0)?, p, &mut rng)
+            sample(&capped(m.read_logits(0)?, softcap), p, &mut rng)
         };
         st.prefill_s = t0.elapsed().as_secs_f64();
         let t1 = std::time::Instant::now();
@@ -292,7 +273,7 @@ impl Engine {
             .launch()?;
             st.steps += 1;
             if !greedy {
-                let lg = m.read_logits(0)?;
+                let lg = capped(m.read_logits(0)?, softcap);
                 pending = Some(1);
                 pos += 1;
                 last = sample(&lg, p, &mut rng);
@@ -330,6 +311,14 @@ impl Engine {
         self.ctx = ctx;
         Ok(st)
     }
+}
+
+/// Gemma final-logit softcapping (monotonic, so greedy paths skip it).
+fn capped(mut lg: Vec<f32>, cap: f32) -> Vec<f32> {
+    if cap > 0.0 {
+        lg.iter_mut().for_each(|v| *v = cap * (*v / cap).tanh());
+    }
+    lg
 }
 
 fn sample(logits: &[f32], p: &GenParams, rng: &mut u64) -> u32 {
@@ -370,4 +359,65 @@ fn sample(logits: &[f32], p: &GenParams, rng: &mut u64) -> u32 {
         }
     }
     idx[cut - 1]
+}
+
+/// (rendered messages, generation opener) for a model family. History assistant turns repeat the
+/// opener's think block so the next request's prompt extends the cached tokens and skips re-prefill.
+pub fn chat_template(arch: Arch, msgs: &[(String, String)], thinking: bool) -> (String, String) {
+    let mut s = String::new();
+    if arch == Arch::Gemma4 {
+        s.push_str("<bos>");
+        for (role, content) in msgs {
+            let role = if role == "assistant" {
+                "model"
+            } else {
+                role.as_str()
+            };
+            s.push_str(&format!(
+                "<|turn>{role}
+{content}<turn|>
+"
+            ));
+        }
+        return (
+            s,
+            "<|turn>model
+"
+            .into(),
+        );
+    }
+    if arch == Arch::Lfm3 {
+        s.push_str("<|startoftext|>");
+    }
+    let think = match (arch, thinking) {
+        (Arch::Qwen35, false) => {
+            "<think>
+
+</think>
+
+"
+        }
+        (Arch::Lfm3, false) => "<think></think>",
+        (Arch::Lfm3, true) => "<think>",
+        _ => "",
+    };
+    for (role, content) in msgs {
+        let pre = if role == "assistant" && !thinking {
+            think
+        } else {
+            ""
+        };
+        s.push_str(&format!(
+            "<|im_start|>{role}
+{pre}{content}<|im_end|>
+"
+        ));
+    }
+    (
+        s,
+        format!(
+            "<|im_start|>assistant
+{think}"
+        ),
+    )
 }

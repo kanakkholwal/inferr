@@ -51,13 +51,10 @@ fn main() -> Result<()> {
     let g = Gguf::open(&a.model)?;
     let tok = Tokenizer::from_gguf(&g)?;
     let text = if std::env::var("CHAT").is_ok() {
-        format!(
-            "<|im_start|>user
-{}<|im_end|>
-<|im_start|>assistant
-",
-            a.prompt
-        )
+        let cfg = inferr::model::Config::from_gguf(&g)?;
+        let (head, opener) =
+            inferr::engine::chat_template(cfg.arch, &[("user".into(), a.prompt.clone())], false);
+        head + &opener
     } else {
         a.prompt.clone()
     };
@@ -93,7 +90,11 @@ fn main() -> Result<()> {
             let m = CudaModel::load(&g, 4096)?;
             m.prefill(&ids, 0, a.nt)?;
             m.stream.synchronize()?;
-            let gpu = m.read_logits(0)?;
+            let mut gpu = m.read_logits(0)?;
+            if m.cfg.softcap > 0.0 {
+                let cap = m.cfg.softcap;
+                gpu.iter_mut().for_each(|v| *v = cap * (*v / cap).tanh());
+            }
             let mut r = CpuRef::new(&g)?;
             let mut cpu = vec![];
             for &t in &ids {
@@ -143,12 +144,18 @@ fn main() -> Result<()> {
             m.stream.synchronize()?;
             let pp = t1.elapsed().as_secs_f64();
             let t2 = Instant::now();
-            for _ in 1..a.n {
-                dec.launch()?;
-            }
-            m.stream.synchronize()?;
+            let out = if m.cfg.n_pl > 0 {
+                // per-layer embedding rows come from the host, so decode is host-driven (no device feedback)
+                let (out, _) = inferr::spec::generate(&m, &ids, a.n, &[1], a.nt)?;
+                out
+            } else {
+                for _ in 1..a.n {
+                    dec.launch()?;
+                }
+                m.stream.synchronize()?;
+                m.read_hist(ids.len(), ids.len() + a.n)?
+            };
             let tg = t2.elapsed().as_secs_f64();
-            let out = m.read_hist(ids.len(), ids.len() + a.n)?;
             println!("{}", tok.decode(&out));
             eprintln!(
                 "prefill {} tok {:.1} tok/s | decode {} tok {:.1} tok/s",
@@ -210,15 +217,23 @@ fn main() -> Result<()> {
                 all_logits: false,
                 chain: true,
             })?;
+            let tp = Instant::now();
             m.prefill(&ids, 0, a.nt)?;
             m.stream.synchronize()?;
+            let pf0 = tp.elapsed().as_secs_f64();
             let t0 = Instant::now();
-            for _ in 1..a.n {
-                dec.launch()?;
-            }
-            m.stream.synchronize()?;
-            let base_t = t0.elapsed().as_secs_f64();
-            let base = m.read_hist(ids.len(), ids.len() + a.n)?;
+            let (base, base_t) = if m.cfg.n_pl > 0 {
+                // Gemma 4 needs host-driven steps (per-layer rows come from the host); minus its prefill
+                let (out, _) = inferr::spec::generate(&m, &ids, a.n, &[1], a.nt)?;
+                (out, t0.elapsed().as_secs_f64() - pf0)
+            } else {
+                for _ in 1..a.n {
+                    dec.launch()?;
+                }
+                m.stream.synchronize()?;
+                let t = t0.elapsed().as_secs_f64();
+                (m.read_hist(ids.len(), ids.len() + a.n)?, t)
+            };
             m.stream.synchronize()?;
             // speculative (timing includes its own prefill, so subtract a measured prefill)
             // warm-up: first use compiles/loads the prefill module and initializes cuBLAS

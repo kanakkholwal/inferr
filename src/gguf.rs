@@ -116,6 +116,7 @@ impl TensorInfo {
 }
 
 pub struct Gguf {
+    pub path: std::path::PathBuf,
     pub mmap: Mmap,
     pub kv: HashMap<String, Value>,
     pub tensors: HashMap<String, TensorInfo>,
@@ -217,6 +218,7 @@ impl Gguf {
         let data_start = r.p.div_ceil(align) * align;
         let tensors = infos.into_iter().map(|t| (t.name.clone(), t)).collect();
         Ok(Gguf {
+            path: path.to_path_buf(),
             mmap,
             kv,
             tensors,
