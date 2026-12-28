@@ -1,13 +1,19 @@
 [package]
 name = "inferr-server"
-description = "OpenAI-compatible server"
+description = "OpenAI-compatible server: native CUDA LLM plus plug-in backends"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
 inferr-cuda.workspace = true
+inferr-backends.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+axum = { version = "0.8", features = ["multipart"] }
+tokio-stream = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_yaml_ng = "0.10"
 
 [[bin]]
 name = "serve"

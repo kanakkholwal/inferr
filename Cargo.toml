@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/cuda", "crates/server"]
+members = ["crates/core", "crates/cuda", "crates/server", "crates/proto", "crates/backends", "crates/whisper", "crates/kokoro"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +9,12 @@ edition = "2024"
 [workspace.dependencies]
 inferr-core = { path = "crates/core" }
 inferr-cuda = { path = "crates/cuda" }
+inferr-proto = { path = "crates/proto" }
+inferr-backends = { path = "crates/backends" }
+tonic = "0.14"
+tonic-prost = "0.14"
+prost = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "time", "sync", "signal"] }
 cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "cublas", "cuda-13030", "fallback-dynamic-loading"] }
 memmap2 = "0.9"
 half = "2.7"

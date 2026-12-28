@@ -1,0 +1,16 @@
+[package]
+name = "inferr-kokoro"
+description = "Text-to-speech backend (Kokoro-82M on ONNX Runtime) speaking the LocalAI gRPC protocol"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+inferr-proto.workspace = true
+tonic.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+loqui-kokoro = "0.4"
+loqui-g2p = "0.4"
+
+[features]
+cuda = ["loqui-kokoro/cuda"]

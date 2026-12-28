@@ -1,0 +1,83 @@
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+/// One model config file (`<models dir>/*.yaml`), a subset of LocalAI's model YAML plus
+/// `vram_mb`, so the same files describe models for both servers.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelCfg {
+    pub name: String,
+    /// `whisper` resolves to `inferr-whisper[.exe]` beside the server; a path is used as is.
+    pub backend: String,
+    #[serde(default)]
+    pub parameters: Params,
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// LocalAI usecase flags: `chat`, `transcript`, `tts`.
+    #[serde(default)]
+    pub known_usecases: Vec<String>,
+    /// VRAM the backend holds while loaded (0 = runs on the CPU).
+    #[serde(default)]
+    pub vram_mb: u64,
+    #[serde(default)]
+    pub cuda: bool,
+    #[serde(default)]
+    pub threads: i32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Params {
+    #[serde(default)]
+    pub model: String,
+}
+
+impl ModelCfg {
+    pub fn serves(&self, usecase: &str) -> bool {
+        self.known_usecases
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(usecase))
+            || match usecase {
+                "transcript" => self.backend == "whisper",
+                "tts" => self.backend == "kokoro",
+                _ => false,
+            }
+    }
+
+    /// Model file path; relative paths are under the models directory.
+    pub fn model_file(&self, dir: &Path) -> PathBuf {
+        let p = PathBuf::from(&self.parameters.model);
+        if p.is_absolute() { p } else { dir.join(p) }
+    }
+
+    pub fn executable(&self) -> PathBuf {
+        let p = PathBuf::from(&self.backend);
+        if p.components().count() > 1 || p.extension().is_some() {
+            return p;
+        }
+        let exe = std::env::current_exe().unwrap_or_default();
+        let dir = exe.parent().unwrap_or(Path::new("."));
+        dir.join(format!(
+            "inferr-{}{}",
+            self.backend,
+            std::env::consts::EXE_SUFFIX
+        ))
+    }
+}
+
+pub fn load_dir(dir: &Path) -> Result<Vec<ModelCfg>> {
+    let mut out = vec![];
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Ok(out);
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if matches!(p.extension().and_then(|x| x.to_str()), Some("yaml" | "yml")) {
+            let text = std::fs::read_to_string(&p)?;
+            let cfg: ModelCfg = serde_yaml_ng::from_str(&text)
+                .with_context(|| format!("parsing {}", p.display()))?;
+            out.push(cfg);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}

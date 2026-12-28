@@ -35,11 +35,37 @@ RTX 3050 Laptop (4 GB), Ryzen 7 7435HS, 16 GB RAM, Windows 11. Q4_K_M models, gr
 - KV cache grows on demand. Recurrent state (conv, DeltaNet) supports rollback for speculative decoding.
 - Prompt cache: LRU of host-RAM snapshots of KV and recurrent state.
 
+## Plug-in backends
+
+The server runs the native CUDA LLM in-process and everything else as separate backend processes
+speaking [LocalAI](https://github.com/mudler/LocalAI)'s gRPC `backend.proto`, so backends work in
+both servers. Backends start on first use, unload when idle, and are evicted least-recently-used
+when a GPU backend needs VRAM. On Windows they run in a job object, so they exit with the server.
+
+| Backend | Does | Runs on | Speed (Ryzen 7 7435HS) |
+|---|---|---|---|
+| `inferr-whisper` | speech-to-text (whisper.cpp) | CPU | 8 s clip in 4.3 s (Whisper small) |
+| `inferr-kokoro` | text-to-speech (Kokoro-82M, ONNX Runtime, GPL-free G2P) | CPU | ~2x real time |
+
+Each model is a YAML file in the models folder (default `%LOCALAPPDATA%\inferr\models`):
+
+```yaml
+name: whisper-1
+backend: whisper              # inferr-whisper beside serve, or a path to any LocalAI backend
+parameters:
+  model: whisper/ggml-small.bin
+known_usecases: [transcript]  # chat | transcript | tts
+vram_mb: 0                    # VRAM held while loaded (0 = CPU)
+```
+
 ## Build
 
 Requires Rust (2024 edition), an NVIDIA driver and the CUDA 13 toolkit (NVRTC + cuBLAS DLLs on `PATH`).
+The Whisper backend also needs CMake and [uv](https://docs.astral.sh/uv/): the setup script installs
+libclang into a local env and, on MSVC, sets the CMake flags whisper.cpp needs to build optimized.
 
 ```sh
+tools/setup-build.sh     # once; writes the machine-local .cargo/config.toml
 cargo build --release
 ```
 
@@ -56,9 +82,16 @@ CHAT=1 inferr spec -m model.gguf -f bench/p_code.txt -n 200
 # correctness against the f32 CPU reference
 inferr check -m model.gguf -f bench/prompt_mid.txt
 
-# OpenAI-compatible server: GET /v1/models, POST /v1/chat/completions (SSE streaming)
-serve -m model.gguf --port 8090 -c 8192
+# OpenAI-compatible server
+serve -m model.gguf [--models DIR] [--port 8090] [-c 8192] [--idle-secs 300]
 ```
+
+| Endpoint | Served by |
+|---|---|
+| `GET /v1/models` | all configured models |
+| `POST /v1/chat/completions` (SSE streaming) | native CUDA LLM |
+| `POST /v1/audio/transcriptions` (multipart; json, text, verbose_json) | `transcript` backends |
+| `POST /v1/audio/speech` (returns WAV) | `tts` backends |
 
 Environment:
 
@@ -70,6 +103,7 @@ Environment:
 | `INFERR_NO_GEMM=1` | Force graph prefill |
 | `INFERR_NP` | Prefill chunk size (default sized to free VRAM) |
 | `VERBOSE=1` | Print kernel and buffer choices |
+| `INFERR_WHISPER_THREADS` | Whisper CPU threads (default: physical cores) |
 
 ## Layout
 
@@ -78,6 +112,10 @@ crates/core      GGUF loader, tokenizers, model configs, f32 CPU reference
 crates/cuda      native CUDA engine: decode graphs, GEMM prefill, spec decoding, prompt cache
   kernels/*.cu   CUDA kernels (decode, prefill)
   src/bin/       inferr CLI, microbenchmarks
-crates/server    OpenAI-compatible server
-bench/, tools/   benchmark scripts, tokenizer and server tests
+crates/server    OpenAI-compatible server: router, backend manager, native LLM worker
+crates/proto     LocalAI backend.proto (vendored, MIT) compiled with protox
+crates/backends  backend process supervisor and gRPC client
+crates/whisper   inferr-whisper backend
+crates/kokoro    inferr-kokoro backend
+bench/, tools/   benchmark scripts, build setup, tokenizer and server tests
 ```

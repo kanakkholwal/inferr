@@ -1,0 +1,14 @@
+[package]
+name = "inferr-proto"
+description = "LocalAI backend.proto (gRPC) client and server types"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tonic.workspace = true
+tonic-prost.workspace = true
+prost.workspace = true
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+protox = "0.10"

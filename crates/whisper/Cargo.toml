@@ -1,0 +1,16 @@
+[package]
+name = "inferr-whisper"
+description = "Speech-to-text backend (whisper.cpp) speaking the LocalAI gRPC protocol"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+inferr-proto.workspace = true
+tonic.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+whisper-rs = "0.16"
+symphonia = { version = "0.5", features = ["mp3", "aac", "isomp4", "flac", "ogg", "vorbis", "wav", "pcm"] }
+
+[features]
+cuda = ["whisper-rs/cuda"]

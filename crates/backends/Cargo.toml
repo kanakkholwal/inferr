@@ -1,0 +1,14 @@
+[package]
+name = "inferr-backends"
+description = "Spawns and supervises LocalAI-protocol backend processes"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+inferr-proto.workspace = true
+tonic.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects"] }
