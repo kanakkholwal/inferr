@@ -427,6 +427,7 @@ pub struct CudaModel {
     /// GEMM prefill allowed (INFERR_NO_GEMM clears it; pathcheck toggles it).
     gemm: Cell<bool>,
     pf: RefCell<Option<prefill::Prefill>>,
+    pfk: RefCell<Option<Rc<prefill::PrefillKern>>>,
 }
 
 /// Launch unless in the descriptor-registering dry pass; records a profiling mark.

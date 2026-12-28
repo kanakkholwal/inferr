@@ -184,9 +184,11 @@ fn cmd_gen(a: &Args, g: &Gguf, tok: &Tokenizer, ids: &[u32]) -> Result<()> {
         m.stream.synchronize()?;
         let pp = t1.elapsed().as_secs_f64();
         let t2 = Instant::now();
+        let mut reprefill = 0.0;
         let out = if m.cfg.n_pl > 0 {
             // per-layer embedding rows come from the host, so decode is host-driven (no device feedback)
-            let (out, _) = inferr_cuda::spec::generate(&m, ids, a.n, &[1], a.nt)?;
+            let (out, st) = inferr_cuda::spec::generate(&m, ids, a.n, &[1], a.nt)?;
+            reprefill = st.prefill_s;
             out
         } else {
             for _ in 1..a.n {
@@ -195,11 +197,8 @@ fn cmd_gen(a: &Args, g: &Gguf, tok: &Tokenizer, ids: &[u32]) -> Result<()> {
             m.stream.synchronize()?;
             m.read_hist(ids.len(), ids.len() + a.n)?
         };
-        let mut tg = t2.elapsed().as_secs_f64();
-        if m.cfg.n_pl > 0 {
-            // spec::generate prefills the prompt again inside the timed window
-            tg -= pp;
-        }
+        // spec::generate prefills the prompt again inside the timed window; subtract its own timing
+        let tg = t2.elapsed().as_secs_f64() - reprefill;
         println!("{}", tok.decode(&out));
         eprintln!(
             "prefill {} tok {:.1} tok/s | decode {} tok {:.1} tok/s",

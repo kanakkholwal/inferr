@@ -422,11 +422,177 @@ __device__ void attn_n_body(const AttnN& a) {
     }
 }
 
+// ---- tensor-core flash attention (fp16 mma.sync m16n8k16, f32 accumulate) ----
+// Block = (kv head, 64/GQA tokens, output-dim slice); 4 warps, warp w owns query rows 16w..16w+15,
+// row r = (token t0 + r / GQA, head kh * GQA + r % GQA). Per KV chunk: S = Q K^T and P V on tensor
+// cores, online softmax in registers, P reused from the S fragments. Heads wider than 256 split their
+// output dims over gridDim.z (each block recomputes S) to bound registers and smem.
+
+__device__ __forceinline__ void mma_f16(float* c, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void ldm_x4(u32& r0, u32& r1, u32& r2, u32& r3, const u16* p) {
+    const u32 a = (u32)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+}
+__device__ __forceinline__ void ldm_x2(u32& r0, u32& r1, const u16* p) {
+    const u32 a = (u32)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(r0), "=r"(r1) : "r"(a));
+}
+__device__ __forceinline__ void ldm_x2t(u32& r0, u32& r1, const u16* p) {
+    const u32 a = (u32)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];" : "=r"(r0), "=r"(r1) : "r"(a));
+}
+__device__ __forceinline__ u32 pack_h2(float lo, float hi) { return (u32)f2h(lo) | ((u32)f2h(hi) << 16); }
+
+template <int HD_> struct MmaCfg {
+    static constexpr int OD = HD_ > 256 ? 256 : HD_;   // output dims per block
+    static constexpr int KCM = HD_ > 256 ? 16 : 32;    // keys per smem chunk
+    static constexpr int QS = HD_ + 8, VS = OD + 8;     // smem row strides (16B aligned, bank-spread)
+    static constexpr int SMEM = (64 * QS + KCM * QS + KCM * VS) * 2;
+};
+
+template <int HD_>
+__device__ void attn_m_body(const AttnN& a) {
+    using C = MmaCfg<HD_>;
+    constexpr int OD = C::OD, KCM = C::KCM, QS = C::QS, VS = C::VS, TQM = 64 / GQA, NJ = KCM / 8, NO = OD / 8;
+    extern __shared__ __align__(16) u16 smm[];
+    u16* qs = smm;
+    u16* ks = qs + 64 * QS;
+    u16* vs = ks + KCM * QS;
+    const int kh = blockIdx.x, t0 = blockIdx.y * TQM, d0 = blockIdx.z * OD;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tq = lane & 3;
+    const int pos0 = *a.pos;
+    const float scale = a.scale > 0.f ? a.scale : rsqrtf((float)HD_);
+    for (int i = threadIdx.x; i < 64 * (HD_ / 2); i += blockDim.x) {
+        const int r = i / (HD_ / 2), d = (i % (HD_ / 2)) * 2, t = t0 + r / GQA;
+        float x0 = 0.f, x1 = 0.f;
+        if (r < TQM * GQA && t < a.n) {
+            const float* q = a.q + ((size_t)t * a.nh + kh * GQA + r % GQA) * HD_ + d;
+            x0 = q[0] * scale; x1 = q[1] * scale;
+        }
+        *(u32*)&qs[r * QS + d] = pack_h2(x0, x1);
+    }
+    // this thread's two rows (g, g + 8 within the warp tile)
+    int P[2], lo[2]; bool rv[2];
+    for (int h = 0; h < 2; h++) {
+        const int r = warp * 16 + g + h * 8, t = t0 + r / GQA;
+        rv[h] = r < TQM * GQA && t < a.n;
+        P[h] = pos0 + (rv[h] ? t : 0);
+        lo[h] = a.window > 0 ? max(0, P[h] - a.window + 1) : 0;
+    }
+    const int Plast = pos0 + min(t0 + TQM, a.n) - 1;
+    const int lo_first = a.window > 0 ? max(0, pos0 + t0 - a.window + 1) : 0;
+    float o[NO][4], m[2] = {-1e30f, -1e30f}, l[2] = {0.f, 0.f};
+#pragma unroll
+    for (int j = 0; j < NO; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
+    for (int c0 = lo_first; c0 <= Plast; c0 += KCM) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < KCM * (HD_ / 8); i += blockDim.x) {
+            const int r = i / (HD_ / 8), d = (i % (HD_ / 8)) * 8, p = c0 + r;
+            uint4 kv = make_uint4(0, 0, 0, 0);
+            if (p <= Plast) kv = *(const uint4*)(a.kc + ((size_t)(p % a.cap) * a.nkv + kh) * HD_ + d);
+            *(uint4*)&ks[r * QS + d] = kv;
+        }
+        for (int i = threadIdx.x; i < KCM * (OD / 8); i += blockDim.x) {
+            const int r = i / (OD / 8), d = (i % (OD / 8)) * 8, p = c0 + r;
+            uint4 vv = make_uint4(0, 0, 0, 0);
+            if (p <= Plast) vv = *(const uint4*)(a.vc + ((size_t)(p % a.cap) * a.nkv + kh) * HD_ + d0 + d);
+            *(uint4*)&vs[r * VS + d] = vv;
+        }
+        __syncthreads();
+        float sc[NJ][4];
+#pragma unroll
+        for (int j = 0; j < NJ; j++) sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.f;
+        const u16* qa = qs + (warp * 16 + (lane & 15)) * QS + (lane >> 4) * 8;
+#pragma unroll 4
+        for (int kk = 0; kk < HD_; kk += 16) {
+            u32 a0, a1, a2, a3;
+            ldm_x4(a0, a1, a2, a3, qa + kk);
+#pragma unroll
+            for (int j = 0; j < NJ; j++) {
+                u32 b0, b1;
+                ldm_x2(b0, b1, ks + (j * 8 + (lane & 7)) * QS + kk + ((lane >> 3) & 1) * 8);
+                mma_f16(sc[j], a0, a1, a2, a3, b0, b1);
+            }
+        }
+        float mx[2] = {m[0], m[1]};
+#pragma unroll
+        for (int j = 0; j < NJ; j++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int h = e >> 1, p = c0 + j * 8 + 2 * tq + (e & 1);
+                const bool ok = rv[h] && p >= lo[h] && p <= P[h];
+                sc[j][e] = ok ? sc[j][e] : -1e30f;
+                mx[h] = fmaxf(mx[h], sc[j][e]);
+            }
+        float rs[2] = {0.f, 0.f}, corr[2];
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffffu, mx[h], 1));
+            mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffffu, mx[h], 2));
+            corr[h] = __expf(m[h] - mx[h]);
+            m[h] = mx[h];
+        }
+#pragma unroll
+        for (int j = 0; j < NJ; j++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int h = e >> 1;
+                const float pe = sc[j][e] > -1e29f ? __expf(sc[j][e] - m[h]) : 0.f;
+                sc[j][e] = pe;
+                rs[h] += pe;
+            }
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            rs[h] += __shfl_xor_sync(0xffffffffu, rs[h], 1);
+            rs[h] += __shfl_xor_sync(0xffffffffu, rs[h], 2);
+            l[h] = l[h] * corr[h] + rs[h];
+        }
+#pragma unroll
+        for (int j = 0; j < NO; j++) { o[j][0] *= corr[0]; o[j][1] *= corr[0]; o[j][2] *= corr[1]; o[j][3] *= corr[1]; }
+#pragma unroll
+        for (int kk = 0; kk < KCM / 16; kk++) {
+            const u32 a0 = pack_h2(sc[2 * kk][0], sc[2 * kk][1]), a1 = pack_h2(sc[2 * kk][2], sc[2 * kk][3]);
+            const u32 a2 = pack_h2(sc[2 * kk + 1][0], sc[2 * kk + 1][1]), a3 = pack_h2(sc[2 * kk + 1][2], sc[2 * kk + 1][3]);
+            const u16* vb = vs + (kk * 16 + (lane & 15)) * VS;
+#pragma unroll
+            for (int j = 0; j < NO; j++) {
+                u32 b0, b1;
+                ldm_x2t(b0, b1, vb + j * 8);
+                mma_f16(o[j], a0, a1, a2, a3, b0, b1);
+            }
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+        if (!rv[h]) continue;
+        const int r = warp * 16 + g + h * 8, t = t0 + r / GQA, hq = kh * GQA + r % GQA;
+        const float* row = a.qkv + (size_t)t * a.stride;
+        const float inv = 1.f / l[h];
+#pragma unroll
+        for (int j = 0; j < NO; j++)
+#pragma unroll
+            for (int e = 0; e < 2; e++) {
+                const int d = d0 + j * 8 + 2 * tq + e;
+                float v = o[j][h * 2 + e] * inv;
+                if (a.gate_elem >= 0) {
+                    const float gl = a.gate_elem > 0 ? row[hq * a.q_hs + HD_ + d] : row[a.gate_off + hq];
+                    v /= 1.f + __expf(-gl);
+                }
+                a.out[(size_t)t * a.nh * HD_ + hq * HD_ + d] = v;
+            }
+    }
+}
+
 extern "C" __global__ void kv_rope_n(KvP a) { kv_rope_body<HD, NROT>(a); }
 extern "C" __global__ void __launch_bounds__(256) attn_n(AttnN a) { attn_n_body<HD>(a); }
+extern "C" __global__ void __launch_bounds__(128) attn_m(AttnN a) { attn_m_body<HD>(a); }
 #ifdef HD2
 extern "C" __global__ void kv_rope_n2(KvP a) { kv_rope_body<HD2, NROT2>(a); }
 extern "C" __global__ void __launch_bounds__(256) attn_n2(AttnN a) { attn_n_body<HD2>(a); }
+extern "C" __global__ void __launch_bounds__(128) attn_m2(AttnN a) { attn_m_body<HD2>(a); }
 #endif
 
 extern "C" __global__ void set_int(int* p, int v) { *p = v; }

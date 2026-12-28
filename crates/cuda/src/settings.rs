@@ -17,6 +17,8 @@ pub struct Settings {
     pub no_gemm: bool,
     /// INFERR_FORCE_GEMM: GEMM prefill even when free VRAM looks too low (testing).
     pub force_gemm: bool,
+    /// INFERR_ATTN_SCALAR: prefill attention on the old CUDA-core kernel instead of tensor cores.
+    pub attn_scalar: bool,
     /// INFERR_GEMM_F32: fp32 GEMM accumulation everywhere (default fp16 where safe).
     pub gemm_f32: bool,
     /// INFERR_CACHE_MB: prompt-cache budget in host RAM.
@@ -42,6 +44,7 @@ pub fn get() -> &'static Settings {
         prefill_chunk: num("INFERR_NP"),
         no_gemm: flag("INFERR_NO_GEMM"),
         force_gemm: flag("INFERR_FORCE_GEMM"),
+        attn_scalar: flag("INFERR_ATTN_SCALAR"),
         gemm_f32: flag("INFERR_GEMM_F32"),
         cache_mb: num("INFERR_CACHE_MB").unwrap_or(256),
     })

@@ -54,6 +54,8 @@ pub struct SpecStats {
     pub steps: usize,
     pub drafted: usize,
     pub accepted: usize,
+    /// seconds spent on the prompt prefill (up to the first token being read back)
+    pub prefill_s: f64,
 }
 
 /// Greedy speculative decoding with the n-gram drafter: matches plain greedy except at numerical
@@ -71,8 +73,10 @@ pub fn generate(
     for i in 1..=ctx.len() {
         dr.push(&ctx[..i]);
     }
+    let t0 = std::time::Instant::now();
     m.prefill(prompt, 0, prefill_nt)?;
     let mut last = m.read_hist(prompt.len(), prompt.len() + 1)?[0];
+    st.prefill_s = t0.elapsed().as_secs_f64();
     let mut pos = prompt.len();
     let max_draft = sizes.last().copied().unwrap_or(1) - 1;
     let mut out = vec![];

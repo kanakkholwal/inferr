@@ -291,6 +291,7 @@ impl CudaModel {
             dry: Cell::new(false),
             gemm: Cell::new(!crate::settings::get().no_gemm),
             pf: RefCell::new(None),
+            pfk: RefCell::new(None),
             cfg,
             ctx,
             stream,
