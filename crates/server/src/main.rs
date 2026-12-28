@@ -73,17 +73,18 @@ async fn main() -> Result<()> {
         );
     }
     let mgr = Manager::new(cfgs, dir, Duration::from_secs(idle));
-    let llm = match model {
-        Some(path) => {
-            let l = tokio::task::spawn_blocking(move || Llm::start(&path, ctx)).await??;
-            eprintln!("chat model {} loaded (native CUDA, ctx {ctx})", l.id);
-            Some(l)
-        }
-        None => None,
-    };
+    let mut chats: Vec<Arc<dyn ChatBackend>> = vec![];
+    if let Some(path) = model {
+        let l = tokio::task::spawn_blocking(move || Llm::start(&path, ctx)).await??;
+        eprintln!("chat model {} loaded (native CUDA, ctx {ctx})", l.id);
+        chats.push(Arc::new(l));
+    }
+    for cfg in mgr.models().iter().filter(|m| m.serves("chat")) {
+        chats.push(Arc::new(RemoteChat::new(cfg.clone(), mgr.clone())));
+    }
     tokio::spawn(mgr.clone().reap());
     let app = Arc::new(App {
-        llm,
+        chats,
         mgr: mgr.clone(),
     });
     let router = Router::new()

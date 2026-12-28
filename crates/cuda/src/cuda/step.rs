@@ -66,29 +66,14 @@ impl CudaModel {
         Ok(())
     }
 
-    /// Launches `f` with one param struct, or records it as a megakernel op while building a program.
+    /// Launches `f` with one param struct (skipped in the descriptor-registering dry pass).
     pub(super) fn op<T: DeviceRepr + Copy>(
         &self,
         f: &CudaFunction,
         cfg: LaunchConfig,
         label: &'static str,
-        ty: i32,
-        nvb: i32,
         p: T,
     ) -> Result<()> {
-        if let Some(r) = self.rec.borrow_mut().as_mut() {
-            r.push(Op {
-                ty,
-                k: 0,
-                nseg: 0,
-                gateup: 0,
-                segs: 0,
-                nvb,
-                pad: 0,
-                blob: blob(&p),
-            });
-            return Ok(());
-        }
         launch!(self, f, cfg, label; &p)
     }
 
@@ -172,19 +157,6 @@ impl CudaModel {
                 0
             },
         );
-        if let Some(r) = self.rec.borrow_mut().as_mut() {
-            r.push(Op {
-                ty: OP_MATVEC,
-                k: k as i32,
-                nseg,
-                gateup: gu,
-                segs: sp,
-                nvb: 0,
-                pad: 0,
-                blob: blob(&pro),
-            });
-            return Ok(());
-        }
         let cfg = LaunchConfig {
             grid_dim: (grid, 1, 1),
             block_dim: (256, 1, 1),
@@ -212,8 +184,6 @@ impl CudaModel {
                 &kn.embed,
                 cfg,
                 "embed",
-                OP_EMBED,
-                0,
                 EmbedP {
                     m: self.emb.mat,
                     tok,
@@ -344,7 +314,7 @@ impl CudaModel {
             commit: cm,
             phase: ph,
         };
-        self.op(&kn.argmax, cfg, "argmax", OP_ARGMAX, 0, ap)
+        self.op(&kn.argmax, cfg, "argmax", ap)
     }
 
     /// FFN (post-attention residual + norm, gate/up, down) and, for Gemma 4, the per-layer
@@ -476,7 +446,7 @@ impl CudaModel {
             l: li,
             slots,
         };
-        self.op(&kn.conv, cfg, "conv", OP_CONV, 0, cp)?;
+        self.op(&kn.conv, cfg, "conv", cp)?;
         let pro = Pro {
             mode: 0,
             input: y,
@@ -552,7 +522,7 @@ impl CudaModel {
             l: l_i,
             slots,
         };
-        self.op(&kn.gdn_conv, cfg, "gdn_conv", OP_GCONV, 0, gcp)?;
+        self.op(&kn.gdn_conv, cfg, "gdn_conv", gcp)?;
         let gp = GdnP {
             conv: gc,
             proj,
@@ -578,15 +548,7 @@ impl CudaModel {
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
-        // megakernel blocks have 8 warps = 8 columns, so 16 virtual blocks per head
-        self.op(
-            &kn.gdn_rec,
-            cfg,
-            "gdn_rec",
-            OP_GREC,
-            (nv * c.gdn_state / 8) as i32,
-            gp,
-        )?;
+        self.op(&kn.gdn_rec, cfg, "gdn_rec", gp)?;
         let (go, nw, y, z_off, nv_i) = (
             self.p(&self.gout),
             self.p(norm),
@@ -609,7 +571,7 @@ impl CudaModel {
             nv: nv_i,
             eps,
         };
-        self.op(&kn.gdn_norm, cfg, "gdn_norm", OP_GNORM, nv as i32, gn)?;
+        self.op(&kn.gdn_norm, cfg, "gdn_norm", gn)?;
         let pro = Pro {
             mode: 0,
             input: y,
@@ -721,7 +683,7 @@ impl CudaModel {
             block_dim: (128, 1, 1),
             shared_mem_bytes: Self::attn_smem(c, nt, hd) as u32,
         };
-        self.op(f, cfg, "attn", OP_ATTN, c.n_head_kv as i32 * NSPLIT, a)?;
+        self.op(f, cfg, "attn", a)?;
         let pro = Pro {
             mode: 0,
             input: self.p(&self.ybuf),
@@ -738,7 +700,9 @@ impl CudaModel {
         Ok(())
     }
 
-    /// Captured graph for a step kind (built on first use).
+    /// Captured graph for a step kind (built on first use). Decision (architecture): one graph of
+    /// ordinary kernels; a persistent megakernel (git 72ae2dc) lost, as it ran every op at the
+    /// worst op's register count (1-2 blocks/SM) and paid ~120 grid barriers per token.
     pub fn graph(&self, kind: StepKind) -> Result<Rc<CudaGraph>> {
         if let Some(g) = self.graphs.borrow().get(&kind) {
             return Ok(g.clone());
@@ -750,54 +714,11 @@ impl CudaModel {
         r?;
         let host = self.desc_host.borrow().clone();
         self.upload_desc(&host)?;
-        let kn = self.kernels(kind.nt)?;
-        let mk = kn.mk.as_ref().filter(|_| crate::settings::get().megakernel);
-        let g = if let Some((f, occ)) = mk {
-            // megakernel: record the step as an op list, run it with one persistent launch
-            *self.rec.borrow_mut() = Some(vec![]);
-            let r = self.enqueue_step(kind);
-            let ops = self.rec.borrow_mut().take().unwrap_or_default();
-            r?;
-            let bytes: Vec<u8> = ops
-                .iter()
-                .flat_map(|o| {
-                    unsafe {
-                        std::slice::from_raw_parts(
-                            o as *const Op as *const u8,
-                            std::mem::size_of::<Op>(),
-                        )
-                    }
-                    .to_vec()
-                })
-                .collect();
-            let buf = self.stream.clone_htod(&bytes)?;
-            let (opp, nops, bar) = (self.p(&buf), ops.len() as i32, self.p(&self.bar));
-            self.mk_bufs.borrow_mut().push(buf);
-            let smem = self
-                .cfg_ks()
-                .iter()
-                .map(|&k| Self::mv_smem(1, k))
-                .max()
-                .unwrap_or(0) as u32;
-            let cfg = LaunchConfig {
-                grid_dim: (self.nsm * occ, 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: smem,
-            };
-            self.stream
-                .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            let r = launch!(self, f, cfg, "mk"; &opp, &nops, &bar);
-            let g = self.stream.end_capture(sys::CUgraphInstantiate_flags(0))?;
-            r?;
-            g
-        } else {
-            self.stream
-                .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            let r = self.enqueue_step(kind);
-            let g = self.stream.end_capture(sys::CUgraphInstantiate_flags(0))?;
-            r?;
-            g
-        };
+        self.stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        let r = self.enqueue_step(kind);
+        let g = self.stream.end_capture(sys::CUgraphInstantiate_flags(0))?;
+        r?;
         let g = Rc::new(g.context("empty graph")?);
         g.upload()?;
         self.graphs.borrow_mut().insert(kind, g.clone());

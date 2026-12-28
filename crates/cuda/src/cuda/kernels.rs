@@ -32,11 +32,9 @@ impl CudaModel {
         ks.dedup();
         let mv_list: String = ks.iter().map(|k| format!("MV({k}) ")).collect();
         let mmv_list: String = ks.iter().map(|k| format!("MMV({k}) ")).collect();
-        let mvc_list: String = ks.iter().map(|k| format!("MVC({k}) ")).collect();
-        let mvp_list: String = ks.iter().map(|k| format!("MVP({k}) ")).collect();
         let extra = &crate::settings::get().defs;
         let mut defs = format!(
-            "{extra}\n#define NT {nt}\n#define HD {}\n#define NROT {}\n#define GQA {}\n#define MV_LIST {mv_list}\n#define MMV_LIST {mmv_list}\n#define MVC_LIST {mvc_list}\n#define MVP_LIST {mvp_list}\n",
+            "{extra}\n#define NT {nt}\n#define HD {}\n#define NROT {}\n#define GQA {}\n#define MV_LIST {mv_list}\n#define MMV_LIST {mmv_list}\n",
             c.head_dim,
             c.n_rot,
             c.n_head / c.n_head_kv.max(1)
@@ -141,23 +139,6 @@ impl CudaModel {
             gdn_norm: module.load_function("gdn_norm")?,
             embed: module.load_function("embed")?,
             argmax: module.load_function("argmax_k")?,
-            mk: if nt == 1 {
-                let f = module.load_function("mk")?;
-                let smem = ks.iter().map(|&k| Self::mv_smem(1, k)).max().unwrap_or(0);
-                f.set_attribute(
-                    sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    smem as i32,
-                )?;
-                let occ = f
-                    .occupancy_max_active_blocks_per_multiprocessor(256, smem, None)?
-                    .max(1);
-                if verbose {
-                    eprintln!("mk regs {} smem {smem} blocks/SM {occ}", f.num_regs()?);
-                }
-                Some((f, occ))
-            } else {
-                None
-            },
             rd: module.load_function("rd_bench")?,
             _module: module,
         });

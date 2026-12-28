@@ -411,7 +411,7 @@ __device__ __forceinline__ void prefetch_row(const Mat& m, int row) {
     }
 }
 
-// bid/nblk: (virtual) block index and count, so the megakernel can run this on a persistent grid.
+// bid/nblk: block index and count, passed explicitly so the body does not assume the launch shape.
 template <int K, int F = 0>
 __device__ void matvec_impl(const Pro& p, const Seg* s, int nseg, int gateup, int bid, int nblk, signed char* smem) {
     constexpr bool EXT = (F & MVF_EXT) != 0;
@@ -778,7 +778,7 @@ struct AttnP {
 // Shared memory bytes of attn_body<HD_> (dynamic: head dim 512 with 16 tokens exceeds 48 KB).
 #define ATTN_SMEM(HD_) ((GQA * (HD_) * 4) + 2 * (NT * (HD_) * 2) + 2 * (4 * GQA * 4) + (4 * GQA * (HD_) * 4))
 
-// Uses warps 0-3; extra warps (megakernel blocks of 256) only join the barriers.
+// Uses warps 0-3; any extra warps in the block only join the barriers.
 template <int HD_, int NROT_>
 __device__ void attn_body(const AttnP& a, int kh, int s, int t, char* sm) {
     constexpr int DPL_ = HD_ / 32;
@@ -793,7 +793,7 @@ __device__ void attn_body(const AttnP& a, int kh, int s, int t, char* sm) {
     const bool aw = warp < 4;
     const int pos0 = *a.pos, P = pos0 + t;
     const float* base = a.qkv;
-    __syncthreads();   // previous body's smem reads are done (megakernel loops this body)
+    __syncthreads();   // previous body's smem reads are done
     for (int tt = warp; aw && !a.kv_ro && tt <= t; tt += 4) {
         const float* row = base + (size_t)tt * a.stride;
         float k[DPL_], v[DPL_];
@@ -1144,119 +1144,6 @@ __device__ void argmax_body(const ArgP& a, int row) {
 }
 
 extern "C" __global__ void argmax_k(ArgP a) { argmax_body(a, blockIdx.x); }
-
-// ---- decode megakernel (NT = 1), opt-in via INFERR_MK=1 ----
-// Decision (architecture): kept off. One persistent kernel walks an op list with grid barriers and
-// L2-prefetches the next op's rows, but it inherits the worst op's registers (128 LFM3, 255 Qwen3.5)
-// so every op runs at 1-2 blocks/SM, and ~120 barriers/token cost what the prefetch saves:
-// LFM3 138 vs 145.5 tok/s, Qwen3.5 51.3 vs 58.3 (graphs). Capping regs to 64 spills (98 tok/s).
-#define OP_EMBED 1
-#define OP_MATVEC 2
-#define OP_CONV 3
-#define OP_ATTN 4
-#define OP_GCONV 5
-#define OP_GREC 6
-#define OP_GNORM 7
-#define OP_ARGMAX 8
-
-struct Op {
-    int type; int k; int nseg; int gateup;
-    const Seg* segs;
-    int nvb;              // virtual blocks (attn: nkv*nsplit; grec: nv*S/8; gnorm: nv)
-    int pad;
-    unsigned long long blob[30];   // the op's param struct (Pro / ConvP / AttnP / ...)
-};
-
-// Sense-reversing barrier on a zeroed counter pair; all blocks are co-resident by construction.
-__device__ __forceinline__ void grid_sync(unsigned* bar, unsigned nblk) {
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        volatile unsigned* gen = bar + 1;
-        const unsigned g = *gen;
-        __threadfence();
-        if (atomicAdd(bar, 1) == nblk - 1) {
-            bar[0] = 0;
-            __threadfence();
-            atomicAdd(bar + 1, 1);
-        } else {
-            while (*gen == g) {}
-        }
-        __threadfence();
-    }
-    __syncthreads();
-}
-
-template <int K>
-__device__ __forceinline__ void prefetch_first(const Seg* s, int nseg, int gateup, int bid) {
-    const int w0 = bid * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    int tot = s[0].m.rows;
-    if (!gateup) for (int i = 1; i < nseg; i++) tot += s[i].m.rows;
-    if (w0 >= tot) return;
-    int lr;
-    const Seg* sg = seg_of(s, gateup ? 1 : nseg, w0, lr);
-    prefetch_row<K>(sg->m, lr);
-    if (gateup) prefetch_row<K>(s[1].m, w0);
-}
-
-#define MVC(KK) case KK: matvec_impl<KK>(*(const Pro*)op.blob, op.segs, op.nseg, op.gateup, bid, nblk, (signed char*)mk_smem); break;
-#define MVP(KK) case KK: prefetch_first<KK>(nx.segs, nx.nseg, nx.gateup, bid); break;
-
-#ifndef MK_MINB
-#define MK_MINB 1
-#endif
-#if NT == 1
-extern "C" __global__ void __launch_bounds__(256, MK_MINB) mk(const Op* __restrict__ ops, int nops, unsigned* bar) {
-    extern __shared__ int4 mk_smem[];
-    const int bid = blockIdx.x, nblk = gridDim.x;
-    for (int i = 0; i < nops; i++) {
-        const Op& op = ops[i];
-        switch (op.type) {
-        case OP_EMBED:
-            if (bid == 0) embed_body(*(const EmbedP*)op.blob, 0);
-            break;
-        case OP_MATVEC:
-            switch (op.k) { MVC_LIST }
-            break;
-        case OP_CONV: {
-            const ConvP& c = *(const ConvP*)op.blob;
-            for (int ch = bid * blockDim.x + threadIdx.x; ch < c.E; ch += nblk * blockDim.x) shortconv_body(c, ch);
-            break;
-        }
-        case OP_GCONV: {
-            const GConvP& c = *(const GConvP*)op.blob;
-            for (int ch = bid * blockDim.x + threadIdx.x; ch < c.C; ch += nblk * blockDim.x) gdn_conv_body(c, ch);
-            break;
-        }
-        case OP_ATTN: {
-            const AttnP& a = *(const AttnP*)op.blob;
-            for (int vb = bid; vb < op.nvb; vb += nblk) attn_body<HD, NROT>(a, vb % a.nkv, vb / a.nkv, 0, (char*)mk_smem);
-            break;
-        }
-        case OP_GREC: {
-            const GdnP& g = *(const GdnP*)op.blob;
-            const int per = 128 / (blockDim.x >> 5);   // column blocks per head
-            for (int vb = bid; vb < op.nvb; vb += nblk) gdn_rec_body(g, vb / per, (vb % per) * (blockDim.x >> 5));
-            break;
-        }
-        case OP_GNORM: {
-            const GNormP& g = *(const GNormP*)op.blob;
-            for (int vb = bid; vb < op.nvb; vb += nblk) { gdn_norm_body(g, vb, 0); __syncthreads(); }
-            break;
-        }
-        case OP_ARGMAX:
-            if (bid == 0) argmax_body(*(const ArgP*)op.blob, 0);
-            break;
-        }
-        if (i + 1 < nops) {
-            const Op& nx = ops[i + 1];
-            if (nx.type == OP_MATVEC) {
-                switch (nx.k) { MVP_LIST }
-            }
-            grid_sync(bar, nblk);
-        }
-    }
-}
-#endif
 
 extern "C" __global__ void rd_bench(const uint4* __restrict__ a, unsigned long long n, unsigned* out) {
     unsigned acc = 0;

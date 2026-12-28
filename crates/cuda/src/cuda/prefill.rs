@@ -88,15 +88,10 @@ pub(super) struct Prefill {
     tmp16: CudaSlice<u16>,
     f16acc: bool,
     xh: CudaSlice<u16>,
-    xq8: CudaSlice<u8>,
-    xd8: CudaSlice<f32>,
-    xs8: CudaSlice<f32>,
     /// f32 GEMM inputs produced between matmuls (conv / attention / GDN outputs)
     y32: CudaSlice<f32>,
-    /// Decision (code): dequant + cuBLAS fp16 is the default. The int8 MMQ kernel (opt-in INFERR_MMQ=1)
-    /// avoids the fp16 scratch but reaches ~12 TOPS vs cuBLAS ~24 TFLOPS on the 3050: 267 ms vs
-    /// 196 ms (deq + gemm + h2f) for a 933-token LFM3 prefill. Needs tile tuning to win.
-    mmq: bool,
+    // Decision (code): dequant + cuBLAS fp16. An int8 MMQ kernel straight from quantized weights
+    // reached ~12 TOPS vs cuBLAS ~24 TFLOPS here (267 vs 196 ms for 933 LFM3 tokens); removed, in git.
     x: [CudaSlice<f32>; 2],
     fbuf: CudaSlice<f32>,
     obuf: CudaSlice<f32>,
@@ -178,9 +173,6 @@ impl CudaModel {
                 "attn_n",
                 "set_int",
                 "h2f_strided",
-                "prep_q8",
-                "mmq",
-                "mmq2",
                 "gelu_mul_pl",
                 "ple_build_n",
             ] {
@@ -214,11 +206,7 @@ impl CudaModel {
                 // fp16 accumulation runs at 2x the fp32-accumulate rate on GeForce tensor cores (llama.cpp's default too)
                 f16acc: !crate::settings::get().gemm_f32,
                 xh: h(np * kmax)?,
-                xq8: st.alloc_zeros::<u8>(np * kmax)?,
-                xd8: z(np * kmax / 32)?,
-                xs8: z(np * kmax / 32)?,
                 y32: z(np * c.q_dim().max(c.gdn_v_dim()).max(e))?,
-                mmq: crate::settings::get().mmq,
                 x: [z(np * e)?, z(np * e)?],
                 fbuf: z(np * e)?,
                 obuf: z(np * e)?,
@@ -328,26 +316,6 @@ impl CudaModel {
         f16acc: bool,
     ) -> Result<()> {
         let (rows, k) = (w.mat.rows as usize, w.mat.k as usize);
-        if p.mmq {
-            let (xq, xd, xs, ni, li) = (
-                self.p(&p.xq8),
-                self.p(&p.xd8),
-                self.p(&p.xs8),
-                n as i32,
-                ldc as i32,
-            );
-            let cfg = LaunchConfig {
-                grid_dim: ((rows as u32).div_ceil(64), (n as u32).div_ceil(64), 1),
-                block_dim: (128, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let k = if crate::settings::get().mmq1 {
-                "mmq"
-            } else {
-                "mmq2"
-            };
-            return launch!(self, &p.f[k], cfg, "mmq"; &w.mat, &xq, &xd, &xs, &ni, &out, &li);
-        }
         let xh = self.p(&p.xh);
         let nb = rows * k / 256;
         let sc = self.p(&p.scratch);
@@ -423,7 +391,7 @@ impl CudaModel {
         self.mark("gemm")
     }
 
-    /// Builds the GEMM input (int8 + scales for mmq, fp16 for cuBLAS) from a residual/norm or plain f32 rows.
+    /// Builds the fp16 GEMM input from a residual/norm or plain f32 rows.
     fn prep(&self, p: &Prefill, pro: Pro, k: usize, n: usize) -> Result<()> {
         let ki = k as i32;
         let cfg = LaunchConfig {
@@ -431,10 +399,6 @@ impl CudaModel {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        if p.mmq {
-            let (xq, xd, xs) = (self.p(&p.xq8), self.p(&p.xd8), self.p(&p.xs8));
-            return launch!(self, &p.f["prep_q8"], cfg, "prep"; &pro, &ki, &xq, &xd, &xs);
-        }
         let xh = self.p(&p.xh);
         launch!(self, &p.f["prep_f16"], cfg, "prep"; &pro, &ki, &xh)
     }

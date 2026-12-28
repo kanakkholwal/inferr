@@ -214,43 +214,6 @@ struct ArgP {
 }
 unsafe impl DeviceRepr for ArgP {}
 
-const OP_EMBED: i32 = 1;
-const OP_MATVEC: i32 = 2;
-const OP_CONV: i32 = 3;
-const OP_ATTN: i32 = 4;
-const OP_GCONV: i32 = 5;
-const OP_GREC: i32 = 6;
-const OP_GNORM: i32 = 7;
-const OP_ARGMAX: i32 = 8;
-
-/// One megakernel instruction; mirrors `struct Op` in decode.cu (param struct copied into blob).
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Op {
-    ty: i32,
-    k: i32,
-    nseg: i32,
-    gateup: i32,
-    segs: u64,
-    nvb: i32,
-    pad: i32,
-    blob: [u64; 30],
-}
-unsafe impl DeviceRepr for Op {}
-
-fn blob<T: Copy>(v: &T) -> [u64; 30] {
-    assert!(std::mem::size_of::<T>() <= 240);
-    let mut b = [0u64; 30];
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            v as *const T as *const u8,
-            b.as_mut_ptr() as *mut u8,
-            std::mem::size_of::<T>(),
-        )
-    };
-    b
-}
-
 /// Device copy of one weight matrix; Q6_K split into (q, sc, d) planes for aligned loads.
 struct DMat {
     _bufs: Vec<CudaSlice<u8>>,
@@ -364,7 +327,6 @@ struct Kernels {
     gdn_norm: CudaFunction,
     embed: CudaFunction,
     argmax: CudaFunction,
-    mk: Option<(CudaFunction, u32)>,
     rd: CudaFunction,
 }
 
@@ -430,10 +392,6 @@ pub struct CudaModel {
     /// GEMM prefill allowed (INFERR_NO_GEMM clears it; pathcheck toggles it).
     gemm: Cell<bool>,
     pf: RefCell<Option<prefill::Prefill>>,
-    /// megakernel program recorder (Some while building) and per-graph op buffers
-    rec: RefCell<Option<Vec<Op>>>,
-    mk_bufs: RefCell<Vec<CudaSlice<u8>>>,
-    bar: CudaSlice<u32>,
 }
 
 /// Launch unless in the descriptor-registering dry pass; records a profiling mark.

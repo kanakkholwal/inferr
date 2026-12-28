@@ -19,11 +19,6 @@ pub struct Settings {
     pub force_gemm: bool,
     /// INFERR_GEMM_F32: fp32 GEMM accumulation everywhere (default fp16 where safe).
     pub gemm_f32: bool,
-    /// INFERR_MMQ / INFERR_MMQ1: int8 GEMM kernels instead of cuBLAS (slower; experiment).
-    pub mmq: bool,
-    pub mmq1: bool,
-    /// INFERR_MK=1: megakernel decode (slower; experiment).
-    pub megakernel: bool,
     /// INFERR_CACHE_MB: prompt-cache budget in host RAM.
     pub cache_mb: usize,
 }
@@ -48,9 +43,6 @@ pub fn get() -> &'static Settings {
         no_gemm: flag("INFERR_NO_GEMM"),
         force_gemm: flag("INFERR_FORCE_GEMM"),
         gemm_f32: flag("INFERR_GEMM_F32"),
-        mmq: flag("INFERR_MMQ"),
-        mmq1: flag("INFERR_MMQ1"),
-        megakernel: std::env::var("INFERR_MK").is_ok_and(|v| v == "1"),
         cache_mb: num("INFERR_CACHE_MB").unwrap_or(256),
     })
 }
