@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
-use inferr::cuda::CudaModel;
-use inferr::engine::{Engine, GenParams};
-use inferr::{gguf::Gguf, tokenizer::Tokenizer};
+use inferr_cuda::cuda::CudaModel;
+use inferr_cuda::engine::{Engine, GenParams};
+use inferr_cuda::{gguf::Gguf, tokenizer::Tokenizer};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};

@@ -74,14 +74,10 @@ Environment:
 ## Layout
 
 ```
-src/cuda.rs          model on GPU, decode graphs, kernel dispatch
-src/prefill_host.rs  GEMM prefill
-src/engine.rs        generation loop, sampling, prompt cache, chat templates
-src/spec.rs          n-gram speculative decoding
-src/cpu_ref.rs       f32 reference forward pass
-src/gguf.rs          GGUF loader
-src/tokenizer.rs     BPE tokenizers
-kernels/*.cu         CUDA kernels (decode, prefill)
-src/bin/             inferr CLI, serve, microbenchmarks
-bench/, tools/       benchmark scripts, tokenizer and server tests
+crates/core      GGUF loader, tokenizers, model configs, f32 CPU reference
+crates/cuda      native CUDA engine: decode graphs, GEMM prefill, spec decoding, prompt cache
+  kernels/*.cu   CUDA kernels (decode, prefill)
+  src/bin/       inferr CLI, microbenchmarks
+crates/server    OpenAI-compatible server
+bench/, tools/   benchmark scripts, tokenizer and server tests
 ```

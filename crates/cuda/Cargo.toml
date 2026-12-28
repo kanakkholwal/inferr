@@ -1,0 +1,16 @@
+[package]
+name = "inferr-cuda"
+description = "Native CUDA LLM engine: decode graphs, GEMM prefill, speculative decoding, prompt cache"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+inferr-core.workspace = true
+cudarc.workspace = true
+anyhow.workspace = true
+half.workspace = true
+memmap2.workspace = true
+
+[[bin]]
+name = "inferr"
+path = "src/bin/inferr.rs"

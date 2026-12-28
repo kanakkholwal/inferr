@@ -1,0 +1,12 @@
+[package]
+name = "inferr-core"
+description = "GGUF loading, tokenizers, model configs and the f32 CPU reference"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+memmap2.workspace = true
+half.workspace = true
+anyhow.workspace = true
+rayon.workspace = true
+fancy-regex.workspace = true

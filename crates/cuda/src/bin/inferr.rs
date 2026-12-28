@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
-use inferr::cuda::{CudaModel, NT_MAX, StepKind};
-use inferr::{cpu_ref::CpuRef, gguf::Gguf, tokenizer::Tokenizer};
+use inferr_cuda::cuda::{CudaModel, NT_MAX, StepKind};
+use inferr_cuda::{cpu_ref::CpuRef, gguf::Gguf, tokenizer::Tokenizer};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -51,9 +51,12 @@ fn main() -> Result<()> {
     let g = Gguf::open(&a.model)?;
     let tok = Tokenizer::from_gguf(&g)?;
     let text = if std::env::var("CHAT").is_ok() {
-        let cfg = inferr::model::Config::from_gguf(&g)?;
-        let (head, opener) =
-            inferr::engine::chat_template(cfg.arch, &[("user".into(), a.prompt.clone())], false);
+        let cfg = inferr_cuda::model::Config::from_gguf(&g)?;
+        let (head, opener) = inferr_cuda::engine::chat_template(
+            cfg.arch,
+            &[("user".into(), a.prompt.clone())],
+            false,
+        );
         head + &opener
     } else {
         a.prompt.clone()
@@ -146,7 +149,7 @@ fn main() -> Result<()> {
             let t2 = Instant::now();
             let out = if m.cfg.n_pl > 0 {
                 // per-layer embedding rows come from the host, so decode is host-driven (no device feedback)
-                let (out, _) = inferr::spec::generate(&m, &ids, a.n, &[1], a.nt)?;
+                let (out, _) = inferr_cuda::spec::generate(&m, &ids, a.n, &[1], a.nt)?;
                 out
             } else {
                 for _ in 1..a.n {
@@ -228,7 +231,7 @@ fn main() -> Result<()> {
             let t0 = Instant::now();
             let (base, base_t) = if m.cfg.n_pl > 0 {
                 // Gemma 4 needs host-driven steps (per-layer rows come from the host); minus its prefill
-                let (out, _) = inferr::spec::generate(&m, &ids, a.n, &[1], a.nt)?;
+                let (out, _) = inferr_cuda::spec::generate(&m, &ids, a.n, &[1], a.nt)?;
                 (out, t0.elapsed().as_secs_f64() - pf0)
             } else {
                 for _ in 1..a.n {
@@ -248,7 +251,7 @@ fn main() -> Result<()> {
             m.stream.synchronize()?;
             let pf = t1.elapsed().as_secs_f64();
             let t2 = Instant::now();
-            let (out, st) = inferr::spec::generate(&m, &ids, a.n, &sizes, a.nt)?;
+            let (out, st) = inferr_cuda::spec::generate(&m, &ids, a.n, &sizes, a.nt)?;
             let spec_t = t2.elapsed().as_secs_f64() - pf;
             println!("{}", tok.decode(&out));
             let same = out == base;

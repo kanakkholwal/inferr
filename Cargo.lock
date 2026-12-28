@@ -107,15 +107,33 @@ dependencies = [
 ]
 
 [[package]]
-name = "inferr"
+name = "inferr-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "cudarc",
  "fancy-regex",
  "half",
  "memmap2",
  "rayon",
+]
+
+[[package]]
+name = "inferr-cuda"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cudarc",
+ "half",
+ "inferr-core",
+ "memmap2",
+]
+
+[[package]]
+name = "inferr-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "inferr-cuda",
  "serde_json",
 ]
 

@@ -1,0 +1,14 @@
+[package]
+name = "inferr-server"
+description = "OpenAI-compatible server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+inferr-cuda.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "serve"
+path = "src/main.rs"
