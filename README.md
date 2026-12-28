@@ -12,8 +12,10 @@ RTX 3050 Laptop (4 GB), Ryzen 7 7435HS, 16 GB RAM, Windows 11. Q4_K_M models, gr
 |---|---|---|---|
 | LFM3 1.7B | **145 / 131** tok/s | 3710 / 4834 tok/s | **1349 / 1450** MiB |
 | Qwen3.5 4B | **58.1 / 51.5** tok/s | 1241 / 1898 tok/s | **3083 / 3286** MiB |
-| Gemma 4 E4B | **50.7 / 46.9** tok/s | 672 (1012 tok) / n/a | ~2.8 GiB weights |
+| Gemma 4 E4B | **50.7 / 46.9** tok/s | 672 / 2720 tok/s | **2951 / 3290** MiB |
 
+- Best of several runs. Peak VRAM: nvidia-smi delta over a 1000-token prompt + 256 generated tokens.
+- Gemma 4 prefill needs ~230 MB free VRAM for the GEMM path; below that it uses graphs (~310 tok/s).
 - Speculative decoding (n-gram drafts, matches greedy except at rare numerical near-ties): LFM3 code edits 2.1x (~305 tok/s), Gemma 4 1.24-1.4x.
 - Prompt cache: a reused 1000-token prefix restores in 3-12 ms instead of a 0.3-4.7 s prefill.
 
