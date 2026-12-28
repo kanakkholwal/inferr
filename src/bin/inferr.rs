@@ -155,7 +155,11 @@ fn main() -> Result<()> {
                 m.stream.synchronize()?;
                 m.read_hist(ids.len(), ids.len() + a.n)?
             };
-            let tg = t2.elapsed().as_secs_f64();
+            let mut tg = t2.elapsed().as_secs_f64();
+            if m.cfg.n_pl > 0 {
+                // spec::generate prefills the prompt again inside the timed window
+                tg -= pp;
+            }
             println!("{}", tok.decode(&out));
             eprintln!(
                 "prefill {} tok {:.1} tok/s | decode {} tok {:.1} tok/s",

@@ -27,6 +27,8 @@ const CTL_OUT: usize = 8 + NT_MAX;
 const CTL_LEN: usize = 8 + 2 * NT_MAX;
 /// Initial full-attention KV capacity (tokens); doubles on demand up to max_ctx.
 const KV_INIT: usize = 1024;
+/// VRAM kept free beside GEMM prefill buffers: cuBLAS handle, workspace and lazily loaded kernels.
+const GEMM_RESERVE: usize = 160 << 20;
 /// Largest tokens-per-step: bounded by matvec shared memory at K = n_ff.
 pub const NT_MAX: usize = 16;
 /// Steps with at least this many tokens use the int8 tensor-core path.
@@ -2037,8 +2039,8 @@ impl CudaModel {
         self.prefill_small(toks, pos0, nt_max)
     }
 
-    /// GEMM prefill needs ~fp16 scratch + cuBLAS (~150-300 MB). On a full card (Gemma 4 leaves
-    /// ~100 MB) that spills to system RAM and decode collapses (5.8 tok/s), so graphs are used.
+    /// GEMM prefill only wins with chunks of 64+ tokens; below that graphs are faster
+    /// (Gemma 4 at 32-token chunks: 190 vs 316 tok/s).
     pub fn gemm_viable(&self) -> bool {
         if std::env::var_os("INFERR_NO_GEMM").is_some() {
             return false;
@@ -2046,10 +2048,17 @@ impl CudaModel {
         if self.pf.borrow().is_some() {
             return true;
         }
-        self.ctx
-            .mem_get_info()
-            .map(|(free, _)| free > 400 << 20)
-            .unwrap_or(false)
+        let (per_tok, wmax) = self.prefill_need();
+        let need = 2 * wmax + 64 * per_tok + GEMM_RESERVE;
+        let free = self.ctx.mem_get_info().map(|m| m.0).unwrap_or(0);
+        if std::env::var_os("VERBOSE").is_some() {
+            eprintln!(
+                "gemm prefill: {} MiB free, {} MiB needed",
+                free >> 20,
+                need >> 20
+            );
+        }
+        free > need
     }
 
     fn prefill_small(&self, toks: &[u32], pos0: usize, nt_max: usize) -> Result<()> {

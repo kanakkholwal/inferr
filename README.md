@@ -12,9 +12,9 @@ RTX 3050 Laptop (4 GB), Ryzen 7 7435HS, 16 GB RAM, Windows 11. Q4_K_M models, gr
 |---|---|---|---|
 | LFM3 1.7B | **145 / 131** tok/s | 3710 / 4834 tok/s | **1349 / 1450** MiB |
 | Qwen3.5 4B | **58.1 / 51.5** tok/s | 1241 / 1898 tok/s | **3083 / 3286** MiB |
-| Gemma 4 E4B | **50.7 / 46.9** tok/s | WIP | ~2.8 GiB weights |
+| Gemma 4 E4B | **50.7 / 46.9** tok/s | 672 (1012 tok) / n/a | ~2.8 GiB weights |
 
-- Speculative decoding (n-gram drafts, output identical to greedy): LFM3 code edits 2.1x (~305 tok/s), Gemma 4 1.24-1.4x.
+- Speculative decoding (n-gram drafts, matches greedy except at rare numerical near-ties): LFM3 code edits 2.1x (~305 tok/s), Gemma 4 1.24-1.4x.
 - Prompt cache: a reused 1000-token prefix restores in 3-12 ms instead of a 0.3-4.7 s prefill.
 
 ## Supported
@@ -29,7 +29,7 @@ RTX 3050 Laptop (4 GB), Ryzen 7 7435HS, 16 GB RAM, Windows 11. Q4_K_M models, gr
 - Kernels are compiled at runtime with NVRTC per model shape; PTX is cached in `%LOCALAPPDATA%\inferr\ptx`.
 - Decode: one CUDA graph per step. Fused norm + residual prologues, int8 dp4a matvec, occupancy-sized grids.
 - Multi-token steps (spec verify, short prefill): int8 `mma.sync`.
-- Long prefill: dequant to fp16 + cuBLAS GEMM, falls back to graphs when VRAM is tight.
+- Long prefill: dequant to fp16 + cuBLAS GEMM, falls back to graphs when VRAM is too tight for 64-token chunks.
 - KV cache grows on demand. Recurrent state (conv, DeltaNet) supports rollback for speculative decoding.
 - Prompt cache: LRU of host-RAM snapshots of KV and recurrent state.
 

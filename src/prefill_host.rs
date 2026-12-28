@@ -122,24 +122,18 @@ impl CudaModel {
         if self.pf.borrow().is_none() {
             let c = &self.cfg;
             let e = c.n_embd;
+            // bigger chunks amortize the per-GEMM weight dequant; size to what VRAM allows after the
+            // fp16 scratch (largest weight)
+            let (per_tok, wmax) = self.prefill_need();
             let kmax = c.n_ff.max(e).max(c.q_dim()).max(c.gdn_v_dim());
-            let attn_w = if c.gate_in_q {
+            let proj_w = (if c.gate_in_q {
                 2 * c.q_dim() + 2 * c.kv_dim()
             } else {
                 c.q_dim() + 2 * c.kv_dim() + c.n_head
-            };
-            let proj_w = attn_w
-                .max(3 * e)
-                .max(c.gdn_conv_dim() + c.gdn_v_dim() + 2 * c.gdn_vheads);
+            })
+            .max(3 * e)
+            .max(c.gdn_conv_dim() + c.gdn_v_dim() + 2 * c.gdn_vheads);
             let ple_rb = self.ple_map.as_ref().map_or(0, |m| m.2);
-            let per_tok = 2 * (kmax + c.q_dim().max(c.gdn_v_dim()).max(e) + c.n_ff)
-                + 4 * (4 * e + proj_w + 2 * c.n_ff + c.gdn_conv_dim() + c.gdn_v_dim() + c.q_dim())
-                + 4 * (2 * c.n_layer * c.n_pl + c.n_pl + e)
-                + ple_rb;
-            // bigger chunks amortize the per-GEMM weight dequant; size to what VRAM allows after the
-            // fp16 scratch (largest weight) and its GEMM output buffer
-            let (wmax, rmax) = self.weight_extents();
-            let per_tok = per_tok + 2 * rmax;
             let (free, _) = self.ctx.mem_get_info()?;
             let free = free.saturating_sub(2 * wmax);
             let np: usize = std::env::var("INFERR_NP")
@@ -148,7 +142,7 @@ impl CudaModel {
                 .unwrap_or_else(|| {
                     [512usize, 256, 128, 64]
                         .into_iter()
-                        .find(|&n| n * per_tok + (256 << 20) < free)
+                        .find(|&n| n * per_tok + GEMM_RESERVE < free)
                         .unwrap_or(32)
                 });
             if std::env::var_os("VERBOSE").is_some() {
@@ -275,6 +269,29 @@ impl CudaModel {
     }
 
     /// out[n][ldc] (f32, first `rows` columns) = x[n][K] (f16) . W^T
+    /// (activation bytes per prefill token, largest weight element count) for the GEMM path.
+    pub(super) fn prefill_need(&self) -> (usize, usize) {
+        let c = &self.cfg;
+        let e = c.n_embd;
+        let kmax = c.n_ff.max(e).max(c.q_dim()).max(c.gdn_v_dim());
+        let attn_w = if c.gate_in_q {
+            2 * c.q_dim() + 2 * c.kv_dim()
+        } else {
+            c.q_dim() + 2 * c.kv_dim() + c.n_head
+        };
+        let proj_w = attn_w
+            .max(3 * e)
+            .max(c.gdn_conv_dim() + c.gdn_v_dim() + 2 * c.gdn_vheads);
+        let ple_rb = self.ple_map.as_ref().map_or(0, |m| m.2);
+        let (wmax, rmax) = self.weight_extents();
+        let per_tok = 2 * (kmax + c.q_dim().max(c.gdn_v_dim()).max(e) + c.n_ff)
+            + 4 * (4 * e + proj_w + 2 * c.n_ff + c.gdn_conv_dim() + c.gdn_v_dim() + c.q_dim())
+            + 4 * (2 * c.n_layer * c.n_pl + c.n_pl + e)
+            + ple_rb
+            + 2 * rmax;
+        (per_tok, wmax)
+    }
+
     /// (largest weight element count, largest row count) over every matrix the GEMM path dequantizes.
     fn weight_extents(&self) -> (usize, usize) {
         let mut mats: Vec<&DMat> = vec![];
