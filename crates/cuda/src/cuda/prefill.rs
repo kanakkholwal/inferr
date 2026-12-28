@@ -1,7 +1,7 @@
 use super::*;
 use cudarc::cublas::{CudaBlas, sys as bsys};
 
-const SRC_P: &str = include_str!("../kernels/prefill.cu");
+const SRC_P: &str = include_str!("../../kernels/prefill.cu");
 const TQ: u32 = 8;
 const KC: usize = 32;
 
@@ -874,6 +874,63 @@ impl CudaModel {
                 };
             }
             self.prefill_chunk(&p, n)?;
+            i += n;
+        }
+        Ok(())
+    }
+}
+
+impl CudaModel {
+    /// Feed `toks` from position `pos0` in chunks of at most nt_max, chaining predictions on device.
+    /// Leaves the first generated token in `tok`/`hist[pos0 + toks.len()]`.
+    pub fn prefill(&self, toks: &[u32], pos0: usize, nt_max: usize) -> Result<()> {
+        self.ensure_ctx(pos0 + toks.len() + NT_MAX)?;
+        if toks.len() > 2 * NT_MAX && self.gemm_viable() {
+            return self.prefill_big(toks, pos0);
+        }
+        if pos0 == 0 {
+            self.reset_state()?;
+        }
+        self.prefill_small(toks, pos0, nt_max)
+    }
+
+    /// GEMM prefill only wins with chunks of 64+ tokens; below that graphs are faster
+    /// (Gemma 4 at 32-token chunks: 190 vs 316 tok/s).
+    pub fn gemm_viable(&self) -> bool {
+        if std::env::var_os("INFERR_NO_GEMM").is_some() {
+            return false;
+        }
+        if self.pf.borrow().is_some() {
+            return true;
+        }
+        let (per_tok, wmax) = self.prefill_need();
+        let need = 2 * wmax + 64 * per_tok + GEMM_RESERVE;
+        let free = self.ctx.mem_get_info().map(|m| m.0).unwrap_or(0);
+        if std::env::var_os("VERBOSE").is_some() {
+            eprintln!(
+                "gemm prefill: {} MiB free, {} MiB needed",
+                free >> 20,
+                need >> 20
+            );
+        }
+        free > need
+    }
+
+    pub(super) fn prefill_small(&self, toks: &[u32], pos0: usize, nt_max: usize) -> Result<()> {
+        self.set_pos(pos0)?;
+        let mut i = 0;
+        while i < toks.len() {
+            let mut n = nt_max.min(toks.len() - i);
+            while !n.is_power_of_two() {
+                n &= n - 1;
+            }
+            self.set_tokens(&toks[i..i + n])?;
+            self.graph(StepKind {
+                nt: n,
+                all_logits: false,
+                chain: true,
+            })?
+            .launch()?;
             i += n;
         }
         Ok(())
