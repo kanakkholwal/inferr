@@ -89,12 +89,12 @@ extern "C" __global__ void prep_f16(Pro p, int K, u16* xh) {
     }
 }
 
-// in place: g = act(g) * u; act 2 = gelu (Gemma 4), else silu
-extern "C" __global__ void silu_mul(float* g, const float* u, long long n, int act) {
+// FFN gate on fp16 GEMM outputs, written as the next GEMM input: out = act(g) * u (2 = gelu, else silu)
+extern "C" __global__ void act_mul_h(const u16* g, const u16* u, u16* out, long long n, int act) {
     const long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const float a = g[i];
-    g[i] = (act == 2 ? gelu_tanh(a) : a / (1.f + __expf(-a))) * u[i];
+    const float a = h2f(g[i]);
+    out[i] = f2h((act == 2 ? gelu_tanh(a) : a / (1.f + __expf(-a))) * h2f(u[i]));
 }
 
 // Gemma 4 per-layer gate: g[t][i] = gelu(g[t][i]) * inp_pl[t][il * npl + i]

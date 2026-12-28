@@ -96,8 +96,8 @@ pub(super) struct Prefill {
     fbuf: CudaSlice<f32>,
     obuf: CudaSlice<f32>,
     proj: CudaSlice<f32>,
-    gate_o: CudaSlice<f32>,
-    up_o: CudaSlice<f32>,
+    /// fp16 up-projection output (the gate output goes to tmp16)
+    up16: CudaSlice<u16>,
     gconv: CudaSlice<f32>,
     gout: CudaSlice<f32>,
     qbuf: CudaSlice<f32>,
@@ -110,6 +110,36 @@ pub(super) struct Prefill {
     ggb: CudaSlice<f32>,
     tok: CudaSlice<i32>,
     attn_smem: u32,
+}
+
+impl Prefill {
+    /// Device bytes held by the prefill buffers (excludes cuBLAS and the module).
+    fn bytes(&self) -> usize {
+        fn b<T>(s: &CudaSlice<T>) -> usize {
+            s.len() * std::mem::size_of::<T>()
+        }
+        b(&self.scratch)
+            + b(&self.tmp16)
+            + b(&self.xh)
+            + b(&self.y32)
+            + b(&self.x[0])
+            + b(&self.x[1])
+            + b(&self.fbuf)
+            + b(&self.obuf)
+            + b(&self.proj)
+            + b(&self.up16)
+            + b(&self.gconv)
+            + b(&self.gout)
+            + b(&self.qbuf)
+            + b(&self.inp_pl)
+            + b(&self.pl_projbuf)
+            + b(&self.pebuf)
+            + b(&self.pe2buf)
+            + b(&self.ple_raw)
+            + b(&self.gqk)
+            + b(&self.ggb)
+            + b(&self.tok)
+    }
 }
 
 impl CudaModel {
@@ -169,7 +199,7 @@ impl CudaModel {
             for n in [
                 "deq_f16",
                 "prep_f16",
-                "silu_mul",
+                "act_mul_h",
                 "embed_n",
                 "shortconv_n",
                 "gdn_conv_n",
@@ -218,8 +248,7 @@ impl CudaModel {
                 fbuf: z(np * e)?,
                 obuf: z(np * e)?,
                 proj: z(np * proj_w)?,
-                gate_o: z(np * c.n_ff)?,
-                up_o: z(np * c.n_ff)?,
+                up16: h(np * c.n_ff)?,
                 gconv: z(np * c.gdn_conv_dim().max(1))?,
                 gout: z(np * c.gdn_v_dim().max(1))?,
                 qbuf: z(np * c.q_dim())?,
@@ -260,7 +289,8 @@ impl CudaModel {
         let ple_rb = self.ple_map.as_ref().map_or(0, |m| m.2);
         let (wmax, rmax) = self.weight_extents();
         let per_tok = 2 * (kmax + c.q_dim().max(c.gdn_v_dim()).max(e) + c.n_ff)
-            + 4 * (4 * e + proj_w + 2 * c.n_ff + c.gdn_conv_dim() + c.gdn_v_dim() + c.q_dim())
+            + 2 * c.n_ff
+            + 4 * (4 * e + proj_w + c.gdn_conv_dim() + c.gdn_v_dim() + c.q_dim())
             + 4 * (2 * c.n_layer * c.n_pl + c.n_pl + e)
             + ple_rb
             + 2 * rmax;
@@ -312,7 +342,11 @@ impl CudaModel {
         self.gemm_acc(p, w, n, out, ldc, p.f16acc)
     }
 
-    /// `f16acc`: fp16 accumulation (2x rate on GeForce) is only safe for normalized inputs.
+    /// Like `gemm` but writes fp16 `out[n][ldc]` directly (no fp32 conversion pass).
+    fn gemm_h(&self, p: &Prefill, w: &DMat, n: usize, out16: u64, ldc: usize) -> Result<()> {
+        self.gemm_into(p, w, n, out16, ldc, p.f16acc, true)
+    }
+
     fn gemm_acc(
         &self,
         p: &Prefill,
@@ -321,6 +355,22 @@ impl CudaModel {
         out: u64,
         ldc: usize,
         f16acc: bool,
+    ) -> Result<()> {
+        self.gemm_into(p, w, n, out, ldc, f16acc, false)
+    }
+
+    /// Dequantizes `w` to the fp16 scratch and multiplies. `f16acc`: fp16 accumulation (2x rate on
+    /// GeForce), only safe for normalized inputs. `out16`: `out` is fp16, else f32.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_into(
+        &self,
+        p: &Prefill,
+        w: &DMat,
+        n: usize,
+        out: u64,
+        ldc: usize,
+        f16acc: bool,
+        out16: bool,
     ) -> Result<()> {
         let (rows, k) = (w.mat.rows as usize, w.mat.k as usize);
         let xh = self.p(&p.xh);
@@ -342,7 +392,19 @@ impl CudaModel {
             _,
             u64,
             usize,
-        ) = if f16acc {
+        ) = if out16 {
+            let (al, be): (*const std::ffi::c_void, *const std::ffi::c_void) = if f16acc {
+                (&a16 as *const u16 as _, &b16 as *const u16 as _)
+            } else {
+                (&a32 as *const f32 as _, &b32 as *const f32 as _)
+            };
+            let comp = if f16acc {
+                bsys::cublasComputeType_t::CUBLAS_COMPUTE_16F
+            } else {
+                bsys::cublasComputeType_t::CUBLAS_COMPUTE_32F
+            };
+            (al, be, bsys::cudaDataType::CUDA_R_16F, comp, out, ldc)
+        } else if f16acc {
             (
                 &a16 as *const u16 as _,
                 &b16 as *const u16 as _,
@@ -384,7 +446,7 @@ impl CudaModel {
                 bsys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
             )?;
         }
-        if f16acc {
+        if f16acc && !out16 {
             self.mark("gemm")?;
             let (ri, ni, li) = (rows as i32, n as i32, ldc as i32);
             let cfg = LaunchConfig {
@@ -530,9 +592,10 @@ impl CudaModel {
         };
         cur ^= 1;
         self.prep(p, pro, e, n)?;
-        let (go, uo) = (self.p(&p.gate_o), self.p(&p.up_o));
-        self.gemm(p, &l.gate, n, go, c.n_ff)?;
-        self.gemm(p, &l.up, n, uo, c.n_ff)?;
+        // gate/up stay fp16 end to end: act_mul_h writes straight into the down GEMM's input
+        let (go, uo, xh) = (self.p(&p.tmp16), self.p(&p.up16), self.p(&p.xh));
+        self.gemm_h(p, &l.gate, n, go, c.n_ff)?;
+        self.gemm_h(p, &l.up, n, uo, c.n_ff)?;
         let cnt = (n * c.n_ff) as i64;
         let cfg = LaunchConfig {
             grid_dim: (((n * c.n_ff) as u32).div_ceil(256), 1, 1),
@@ -540,8 +603,7 @@ impl CudaModel {
             shared_mem_bytes: 0,
         };
         let act = act_code(c);
-        launch!(self, &p.f["silu_mul"], cfg, "silu"; &go, &uo, &cnt, &act)?;
-        self.prep_plain(p, go, c.n_ff, n)?;
+        launch!(self, &p.f["act_mul_h"], cfg, "act"; &go, &uo, &xh, &cnt, &act)?;
         self.gemm(p, &l.down, n, self.p(&p.fbuf), e)?;
         if let Some((pg, pj, _)) = &l.ple {
             // x2 = x1 + norm(ffn) (raw, no pre-norm), pe = gelu(gate . x2) * inp_pl[il], pe2 = proj . pe
@@ -843,6 +905,8 @@ impl CudaModel {
         if pos0 == 0 {
             self.reset_state()?;
         }
+        let fresh = self.pf.borrow().is_none();
+        let free0 = self.ctx.mem_get_info().map(|m| m.0).unwrap_or(0);
         let p = self.prefill_ctx()?;
         let mut i = 0;
         while i < toks.len() {
@@ -871,7 +935,24 @@ impl CudaModel {
                 };
             }
             self.prefill_chunk(&p, n)?;
+            if fresh && i == 0 && crate::settings::get().verbose {
+                self.stream.synchronize()?;
+                let free1 = self.ctx.mem_get_info().map(|m| m.0).unwrap_or(0);
+                let bufs = p.bytes();
+                eprintln!(
+                    "prefill VRAM: {} MiB total = buffers {} MiB + cuBLAS/runtime {} MiB",
+                    free0.saturating_sub(free1) >> 20,
+                    bufs >> 20,
+                    free0.saturating_sub(free1).saturating_sub(bufs) >> 20
+                );
+            }
             i += n;
+        }
+        drop(p);
+        // on a nearly full card the prefill buffers would push later KV growth into system RAM
+        // (WDDM pages silently); rebuilding them next time costs a few ms
+        if self.ctx.mem_get_info().map(|m| m.0).unwrap_or(0) < GEMM_RESERVE {
+            *self.pf.borrow_mut() = None;
         }
         Ok(())
     }

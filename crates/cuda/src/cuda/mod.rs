@@ -28,8 +28,10 @@ const CTL_OUT: usize = 8 + NT_MAX;
 const CTL_LEN: usize = 8 + 2 * NT_MAX;
 /// Initial full-attention KV capacity (tokens); doubles on demand up to max_ctx.
 const KV_INIT: usize = 1024;
-/// VRAM kept free beside GEMM prefill buffers: cuBLAS handle, workspace and lazily loaded kernels.
-const GEMM_RESERVE: usize = 160 << 20;
+/// VRAM kept free beside GEMM prefill buffers. cuBLAS handle, workspace and lazily loaded kernels
+/// measured ~24 MiB on the 3050 (VERBOSE prints it); the rest is headroom. 160 MiB was a guess
+/// that shrank Gemma 4 prefill chunks to 32 tokens and made dequant 42% of prefill.
+const GEMM_RESERVE: usize = 64 << 20;
 /// Largest tokens-per-step: bounded by matvec shared memory at K = n_ff.
 pub const NT_MAX: usize = 16;
 /// Steps with at least this many tokens use the int8 tensor-core path.
