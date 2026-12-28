@@ -1,0 +1,3 @@
+# Batch-1 decode speed + memory: evidence survey (2026-12-27)
+
+Target: RTX 3050 Laptop 4 GB (sm_86, ~192 GB/s, ~2 GB free), Ryzen 7 7435HS (Zen3+, A

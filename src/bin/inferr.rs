@@ -17,7 +17,7 @@ fn parse() -> Result<Args> {
     let mut it = std::env::args().skip(1);
     let cmd = it
         .next()
-        .context("usage: inferr <ref|tok|check|gen|mvbench> -m model -p prompt -n N [--nt N]")?;
+        .context("usage: inferr <gen|spec|check|ref|tok|cachetest|pathcheck|mvbench> -m model.gguf (-p text | -f file) [-n N] [--nt N]")?;
     let mut a = Args {
         cmd,
         model: PathBuf::new(),
@@ -280,6 +280,29 @@ fn main() -> Result<()> {
                     s2[1]
                 );
             }
+        }
+        "pathcheck" => {
+            // GEMM prefill vs graph prefill (already checked against the CPU reference) on the GPU
+            let m = CudaModel::load(&g, 8192)?;
+            m.prefill(&ids, 0, a.nt)?;
+            m.stream.synchronize()?;
+            let big = m.read_logits(0)?;
+            unsafe { std::env::set_var("INFERR_NO_GEMM", "1") };
+            m.prefill(&ids, 0, a.nt)?;
+            m.stream.synchronize()?;
+            let small = m.read_logits(0)?;
+            unsafe { std::env::remove_var("INFERR_NO_GEMM") };
+            let d = big
+                .iter()
+                .zip(&small)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max);
+            let mx = small.iter().map(|v| v.abs()).fold(0f32, f32::max);
+            println!(
+                "gemm vs graph prefill: logits max diff {d:.4} (max |logit| {mx:.2}); argmax {} vs {}",
+                argmax(&big),
+                argmax(&small)
+            );
         }
         "cachetest" => {
             // restore must reproduce the exact state: same suffix path, bit-identical logits

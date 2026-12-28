@@ -186,18 +186,14 @@ impl Engine {
         }
         st.reused_tokens = start;
         // snapshot at caller boundaries and at the end of the bulk (GEMM) part of long prompts
-        // Gemma 4 has no GEMM prefill yet, which snapshots need
-        let mut points: Vec<usize> = if self.m.cfg.n_pl > 0 {
-            vec![]
-        } else {
-            p.cache_points
-                .iter()
-                .copied()
-                .filter(|&b| b > start && b + NT_MAX <= prompt.len())
-                .collect()
-        };
+        let mut points: Vec<usize> = p
+            .cache_points
+            .iter()
+            .copied()
+            .filter(|&b| b > start && b + NT_MAX <= prompt.len())
+            .collect();
         let bulk_end = prompt.len() - NT_MAX.min(prompt.len());
-        if bulk_end > start + 2 * NT_MAX && self.m.cfg.n_pl == 0 {
+        if bulk_end > start + 2 * NT_MAX {
             points.push(bulk_end);
         }
         points.sort();

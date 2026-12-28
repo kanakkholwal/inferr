@@ -3,7 +3,7 @@
 # usage: bench/compare.sh [model-file ...]   (default: LFM3 + Qwen3.5-4B)
 set -u
 cd "$(dirname "$0")/.."
-D="$APPDATA/com.nexonauts.airlock/models/llm"
+D="${MODELS:-$APPDATA/com.nexonauts.airlock/models/llm}"
 models=("$@")
 [ ${#models[@]} -eq 0 ] && models=(LFM3-1.7B-Q4_K_M.gguf Huihui-Qwen3.5-4B-abliterated.Q4_K_M.gguf)
 nvidia-smi --query-gpu=memory.used,memory.free --format=csv,noheader

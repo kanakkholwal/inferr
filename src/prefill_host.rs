@@ -49,6 +49,8 @@ struct KvP {
     q_out: u64,
     nh: i32,
     nkv: i32,
+    v_norm: i32,
+    kv_write: i32,
 }
 unsafe impl DeviceRepr for KvP {}
 
@@ -70,6 +72,7 @@ struct AttnN {
     nh: i32,
     nkv: i32,
     n: i32,
+    scale: f32,
 }
 unsafe impl DeviceRepr for AttnN {}
 
@@ -103,6 +106,11 @@ pub(super) struct Prefill {
     gconv: CudaSlice<f32>,
     gout: CudaSlice<f32>,
     qbuf: CudaSlice<f32>,
+    inp_pl: CudaSlice<f32>,
+    pl_projbuf: CudaSlice<f32>,
+    pebuf: CudaSlice<f32>,
+    pe2buf: CudaSlice<f32>,
+    ple_raw: CudaSlice<u8>,
     gqk: CudaSlice<f32>,
     ggb: CudaSlice<f32>,
     tok: CudaSlice<i32>,
@@ -123,17 +131,24 @@ impl CudaModel {
             let proj_w = attn_w
                 .max(3 * e)
                 .max(c.gdn_conv_dim() + c.gdn_v_dim() + 2 * c.gdn_vheads);
+            let ple_rb = self.ple_map.as_ref().map_or(0, |m| m.2);
             let per_tok = 2 * (kmax + c.q_dim().max(c.gdn_v_dim()).max(e) + c.n_ff)
-                + 4 * (4 * e + proj_w + 2 * c.n_ff + c.gdn_conv_dim() + c.gdn_v_dim() + c.q_dim());
-            // bigger chunks amortize the per-GEMM weight dequant; size to what VRAM allows
+                + 4 * (4 * e + proj_w + 2 * c.n_ff + c.gdn_conv_dim() + c.gdn_v_dim() + c.q_dim())
+                + 4 * (2 * c.n_layer * c.n_pl + c.n_pl + e)
+                + ple_rb;
+            // bigger chunks amortize the per-GEMM weight dequant; size to what VRAM allows after the
+            // fp16 scratch (largest weight) and its GEMM output buffer
+            let (wmax, rmax) = self.weight_extents();
+            let per_tok = per_tok + 2 * rmax;
             let (free, _) = self.ctx.mem_get_info()?;
+            let free = free.saturating_sub(2 * wmax);
             let np: usize = std::env::var("INFERR_NP")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| {
                     [512usize, 256, 128, 64]
                         .into_iter()
-                        .find(|&n| n * per_tok + (160 << 20) < free)
+                        .find(|&n| n * per_tok + (256 << 20) < free)
                         .unwrap_or(32)
                 });
             if std::env::var_os("VERBOSE").is_some() {
@@ -143,8 +158,15 @@ impl CudaModel {
                     free >> 20
                 );
             }
+            let (hd2, nr2) = c.attn_dims(true);
+            let two = hd2 != c.head_dim;
             let src = format!(
-                "#define HD {}\n#define NROT {}\n#define GQA {}\n{SRC_P}",
+                "{}#define HD {}\n#define NROT {}\n#define GQA {}\n{SRC_P}",
+                if two {
+                    format!("#define HD2 {hd2}\n#define NROT2 {nr2}\n")
+                } else {
+                    String::new()
+                },
                 c.head_dim,
                 c.n_rot,
                 c.n_head / c.n_head_kv.max(1)
@@ -162,8 +184,7 @@ impl CudaModel {
                         },
                     )
                     .context("nvrtc prefill")?;
-                    let _ = std::fs::create_dir_all(cache_dir());
-                    let _ = std::fs::write(&path, ptx.to_src());
+                    cache_store(&path, &ptx.to_src());
                     ptx
                 }
             };
@@ -186,60 +207,29 @@ impl CudaModel {
                 "prep_q8",
                 "mmq",
                 "mmq2",
+                "gelu_mul_pl",
+                "ple_build_n",
             ] {
                 f.insert(n, module.load_function(n)?);
             }
-            let attn_smem = ((2 * KC * (c.head_dim + 2)
-                + TQ as usize * (c.n_head / c.n_head_kv.max(1)) * c.head_dim)
-                * 2) as u32;
-            f["attn_n"].set_attribute(
-                sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                attn_smem as i32,
-            )?;
-            let mut wmax = 0usize;
-            let mut rmax = 0usize;
-            let mut track = |m: &DMat| {
-                wmax = wmax.max(m.mat.rows as usize * m.mat.k as usize);
-                rmax = rmax.max(m.mat.rows as usize);
+            if two {
+                f.insert("kv_rope_n2", module.load_function("kv_rope_n2")?);
+                f.insert("attn_n2", module.load_function("attn_n2")?);
+            }
+            let smem_of = |hd: usize| {
+                ((2 * KC * (hd + 2) + TQ as usize * (c.n_head / c.n_head_kv.max(1)) * hd) * 2)
+                    as u32
             };
-            for l in &self.layers {
-                track(&l.gate);
-                track(&l.up);
-                track(&l.down);
-                match &l.mixer {
-                    Mixer::Conv {
-                        in_proj, out_proj, ..
-                    } => {
-                        track(in_proj);
-                        track(out_proj);
-                    }
-                    Mixer::Attn {
-                        wq, wk, wv, wg, wo, ..
-                    } => {
-                        for m in [wq, wo] {
-                            track(m);
-                        }
-                        for m in [wk, wv].into_iter().flatten() {
-                            track(m);
-                        }
-                        if let Some(g) = wg {
-                            track(g);
-                        }
-                    }
-                    Mixer::Gdn {
-                        wqkv,
-                        wz,
-                        walpha,
-                        wbeta,
-                        wout,
-                        ..
-                    } => {
-                        for m in [wqkv, wz, walpha, wbeta, wout] {
-                            track(m);
-                        }
-                    }
+            let attn_smem = smem_of(c.head_dim).max(smem_of(hd2));
+            for k in ["attn_n", "attn_n2"] {
+                if let Some(fk) = f.get(k) {
+                    fk.set_attribute(
+                        sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        attn_smem as i32,
+                    )?;
                 }
             }
+            let (wmax, rmax) = self.weight_extents();
             let st = &self.stream;
             let z = |n: usize| st.alloc_zeros::<f32>(n);
             let h = |n: usize| st.alloc_zeros::<u16>(n);
@@ -264,6 +254,11 @@ impl CudaModel {
                 gconv: z(np * c.gdn_conv_dim().max(1))?,
                 gout: z(np * c.gdn_v_dim().max(1))?,
                 qbuf: z(np * c.q_dim())?,
+                inp_pl: z((np * c.n_layer * c.n_pl).max(1))?,
+                pl_projbuf: z((np * c.n_layer * c.n_pl).max(1))?,
+                pebuf: z((np * c.n_pl).max(1))?,
+                pe2buf: z(np * e)?,
+                ple_raw: st.alloc_zeros::<u8>((np * ple_rb).max(1))?,
                 gqk: z((np * 2 * c.gdn_kheads * c.gdn_state).max(1))?,
                 ggb: z((np * 2 * c.gdn_vheads).max(1))?,
                 tok: st.alloc_zeros::<i32>(np)?,
@@ -280,8 +275,61 @@ impl CudaModel {
     }
 
     /// out[n][ldc] (f32, first `rows` columns) = x[n][K] (f16) . W^T
+    /// (largest weight element count, largest row count) over every matrix the GEMM path dequantizes.
+    fn weight_extents(&self) -> (usize, usize) {
+        let mut mats: Vec<&DMat> = vec![];
+        for l in &self.layers {
+            mats.extend([&l.gate, &l.up, &l.down]);
+            if let Some((g, pj, _)) = &l.ple {
+                mats.extend([g, pj]);
+            }
+            match &l.mixer {
+                Mixer::Conv {
+                    in_proj, out_proj, ..
+                } => mats.extend([in_proj, out_proj]),
+                Mixer::Attn {
+                    wq, wk, wv, wg, wo, ..
+                } => {
+                    mats.extend([wq, wo]);
+                    mats.extend([wk, wv, wg].into_iter().flatten());
+                }
+                Mixer::Gdn {
+                    wqkv,
+                    wz,
+                    walpha,
+                    wbeta,
+                    wout,
+                    ..
+                } => mats.extend([wqkv, wz, walpha, wbeta, wout]),
+            }
+        }
+        if let Some(m) = &self.pl_proj {
+            mats.push(m);
+        }
+        let wmax = mats
+            .iter()
+            .map(|m| m.mat.rows as usize * m.mat.k as usize)
+            .max()
+            .unwrap_or(0);
+        let rmax = mats.iter().map(|m| m.mat.rows as usize).max().unwrap_or(0);
+        (wmax, rmax)
+    }
+
     /// out[n][ldc] (first `rows` columns) = prepared activation (from `prep`) . W^T
     fn gemm(&self, p: &Prefill, w: &DMat, n: usize, out: u64, ldc: usize) -> Result<()> {
+        self.gemm_acc(p, w, n, out, ldc, p.f16acc)
+    }
+
+    /// `f16acc`: fp16 accumulation (2x rate on GeForce) is only safe for normalized inputs.
+    fn gemm_acc(
+        &self,
+        p: &Prefill,
+        w: &DMat,
+        n: usize,
+        out: u64,
+        ldc: usize,
+        f16acc: bool,
+    ) -> Result<()> {
         let (rows, k) = (w.mat.rows as usize, w.mat.k as usize);
         if p.mmq {
             let (xq, xd, xs, ni, li) = (
@@ -322,7 +370,7 @@ impl CudaModel {
             _,
             u64,
             usize,
-        ) = if p.f16acc {
+        ) = if f16acc {
             (
                 &a16 as *const u16 as _,
                 &b16 as *const u16 as _,
@@ -364,7 +412,7 @@ impl CudaModel {
                 bsys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
             )?;
         }
-        if p.f16acc {
+        if f16acc {
             self.mark("gemm")?;
             let (ri, ni, li) = (rows as i32, n as i32, ldc as i32);
             let cfg = LaunchConfig {
@@ -422,23 +470,51 @@ impl CudaModel {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
-            launch!(self, &p.f["embed_n"], cfg, "embed"; &self.emb.mat, &tok, &x)?;
+            let sc = c.embed_scale;
+            launch!(self, &p.f["embed_n"], cfg, "embed"; &self.emb.mat, &tok, &x, &sc)?;
         }
         let opt = |o: &Option<CudaSlice<f32>>| o.as_ref().map_or(0, |v| self.p(v));
         let ni = n as i32;
+        let npl = c.n_pl;
+        if let (Some(plp), Some(pln)) = (&self.pl_proj, &self.pl_norm) {
+            self.prep_plain(p, self.p(&p.x[0]), e, n)?;
+            self.gemm(p, plp, n, self.p(&p.pl_projbuf), c.n_layer * npl)?;
+            let (pj, raw, pw, out) = (
+                self.p(&p.pl_projbuf),
+                self.p(&p.ple_raw),
+                self.p(pln),
+                self.p(&p.inp_pl),
+            );
+            let (nl, np_i, ee) = (c.n_layer as i32, npl as i32, eps * e as f32);
+            let cfg = LaunchConfig {
+                grid_dim: (c.n_layer as u32, n as u32, 1),
+                block_dim: (npl as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            launch!(self, &p.f["ple_build_n"], cfg, "ple_build"; &pj, &raw, &pw, &out, &nl, &np_i, &ee)?;
+        }
+        // residual update still pending from the previous layer: (branch output, its post-norm, scale)
+        let pending = |il: usize| -> (u64, u64, f32) {
+            if il == 0 {
+                return (0, 0, 0.0);
+            }
+            let pl = &self.layers[il - 1];
+            match &pl.ple {
+                Some((_, _, post)) => (self.p(&p.pe2buf), self.p(post), pl.out_scale),
+                None => (self.p(&p.fbuf), opt(&pl.post_ffn_norm), 0.0),
+            }
+        };
         for (il, l) in self.layers.iter().enumerate() {
+            let (pf, ppw, psc) = pending(il);
             let pro = Pro {
                 mode: 1,
                 xres: self.p(&p.x[cur]),
-                f: if il > 0 { self.p(&p.fbuf) } else { 0 },
-                pw: if il > 0 {
-                    opt(&self.layers[il - 1].post_ffn_norm)
-                } else {
-                    0
-                },
+                f: pf,
+                pw: ppw,
                 nw: self.p(&l.attn_norm),
                 xout: self.p(&p.x[cur ^ 1]),
                 eps,
+                scale: psc,
                 ..Default::default()
             };
             cur ^= 1;
@@ -562,20 +638,20 @@ impl CudaModel {
                     swa,
                     ..
                 } => {
-                    // Gemma 4 (shared KV, two head dims) is not on the GEMM path yet: prefill() routes it to graphs
                     let kv = self.kv_of(*src)?;
-                    let (kc, vc, cap) = (&kv.kc, &kv.vc, &kv.cap);
-                    let (wk, wv, knorm) = (
-                        wk.as_ref().context("shared KV")?,
-                        wv.as_ref().context("shared KV")?,
-                        knorm.as_ref().context("shared KV")?,
-                    );
-                    let (qd, kvd, hd) = (c.q_dim(), c.kv_dim(), c.head_dim);
+                    let (kc, vc, cap) = (&kv.kc, &kv.vc, kv.cap);
+                    let (hd, _) = c.attn_dims(*swa);
+                    let (qd, kvd) = (c.n_head * hd, c.n_head_kv * hd);
                     let qw = if c.gate_in_q { 2 * qd } else { qd };
-                    let stride = qw + 2 * kvd + if c.gate_in_q { 0 } else { c.n_head };
+                    let own = wk.is_some();
+                    let stride = qw
+                        + if own { 2 * kvd } else { 0 }
+                        + if wg.is_some() { c.n_head } else { 0 };
                     self.gemm(p, wq, n, proj, stride)?;
-                    self.gemm(p, wk, n, proj + (qw * 4) as u64, stride)?;
-                    self.gemm(p, wv, n, proj + ((qw + kvd) * 4) as u64, stride)?;
+                    if let (Some(wk), Some(wv)) = (wk, wv) {
+                        self.gemm(p, wk, n, proj + (qw * 4) as u64, stride)?;
+                        self.gemm(p, wv, n, proj + ((qw + kvd) * 4) as u64, stride)?;
+                    }
                     if let Some(wg) = wg {
                         self.gemm(p, wg, n, proj + ((qw + 2 * kvd) * 4) as u64, stride)?;
                     }
@@ -584,6 +660,7 @@ impl CudaModel {
                     } else {
                         hd as i32
                     };
+                    let alt = hd != c.head_dim;
                     let kvp = KvP {
                         qkv: proj,
                         stride: stride as i32,
@@ -591,7 +668,7 @@ impl CudaModel {
                         k_off: qw as i32,
                         v_off: (qw + kvd) as i32,
                         qn: self.p(qn),
-                        kn: self.p(knorm),
+                        kn: knorm.as_ref().map_or(0, |k| self.p(k)),
                         inv_freq: if *swa {
                             self.p(&self.inv_freq_swa)
                         } else {
@@ -599,42 +676,52 @@ impl CudaModel {
                         },
                         kc: self.p(kc),
                         vc: self.p(vc),
-                        cap: *cap,
+                        cap,
                         pos,
                         eps,
                         q_out: self.p(&p.qbuf),
                         nh: c.n_head as i32,
                         nkv: c.n_head_kv as i32,
+                        v_norm: c.v_norm as i32,
+                        kv_write: own as i32,
                     };
+                    let heads = c.n_head + if own { c.n_head_kv } else { 0 };
                     let cfg = LaunchConfig {
-                        grid_dim: (n as u32, ((c.n_head + c.n_head_kv) as u32).div_ceil(4), 1),
+                        grid_dim: (n as u32, (heads as u32).div_ceil(4), 1),
                         block_dim: (128, 1, 1),
                         shared_mem_bytes: 0,
                     };
-                    launch!(self, &p.f["kv_rope_n"], cfg, "kv_rope"; &kvp)?;
+                    launch!(self, &p.f[if alt { "kv_rope_n2" } else { "kv_rope_n" }], cfg, "kv_rope"; &kvp)?;
                     let an = AttnN {
                         q: self.p(&p.qbuf),
                         qkv: proj,
                         stride: stride as i32,
                         q_hs,
                         gate_off: (qw + 2 * kvd) as i32,
-                        gate_elem: c.gate_in_q as i32,
+                        gate_elem: if c.gate_in_q {
+                            1
+                        } else if wg.is_some() {
+                            0
+                        } else {
+                            -1
+                        },
                         kc: self.p(kc),
                         vc: self.p(vc),
-                        cap: *cap,
+                        cap,
                         window: if *swa { c.n_swa as i32 } else { 0 },
                         pos,
                         out: self.p(&p.y32),
                         nh: c.n_head as i32,
                         nkv: c.n_head_kv as i32,
                         n: ni,
+                        scale: c.attn_scale,
                     };
                     let cfg = LaunchConfig {
                         grid_dim: (c.n_head_kv as u32, (n as u32).div_ceil(TQ), 1),
                         block_dim: (256, 1, 1),
                         shared_mem_bytes: p.attn_smem,
                     };
-                    launch!(self, &p.f["attn_n"], cfg, "attn"; &an)?;
+                    launch!(self, &p.f[if alt { "attn_n2" } else { "attn_n" }], cfg, "attn"; &an)?;
                     self.prep_plain(p, self.p(&p.y32), qd, n)?;
                     self.gemm(p, wo, n, self.p(&p.obuf), e)?;
                 }
@@ -664,9 +751,42 @@ impl CudaModel {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
-            launch!(self, &p.f["silu_mul"], cfg, "silu"; &go, &uo, &cnt)?;
+            let act = if c.gelu { 2i32 } else { 1i32 };
+            launch!(self, &p.f["silu_mul"], cfg, "silu"; &go, &uo, &cnt, &act)?;
             self.prep_plain(p, go, c.n_ff, n)?;
             self.gemm(p, &l.down, n, self.p(&p.fbuf), e)?;
+            if let Some((pg, pj, _)) = &l.ple {
+                // x2 = x1 + norm(ffn) (raw, no pre-norm), pe = gelu(gate . x2) * inp_pl[il], pe2 = proj . pe
+                let pro = Pro {
+                    mode: 1,
+                    xres: self.p(&p.x[cur]),
+                    f: self.p(&p.fbuf),
+                    pw: opt(&l.post_ffn_norm),
+                    nw: 0,
+                    xout: self.p(&p.x[cur ^ 1]),
+                    eps,
+                    ..Default::default()
+                };
+                cur ^= 1;
+                self.prep(p, pro, e, n)?;
+                // input is the raw residual stream (no pre-norm), too large for fp16 accumulation
+                self.gemm_acc(p, pg, n, self.p(&p.pebuf), npl, false)?;
+                let (pe, ip, il_i, nl, np_i) = (
+                    self.p(&p.pebuf),
+                    self.p(&p.inp_pl),
+                    il as i32,
+                    c.n_layer as i32,
+                    npl as i32,
+                );
+                let cfg = LaunchConfig {
+                    grid_dim: (((n * npl) as u32).div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                launch!(self, &p.f["gelu_mul_pl"], cfg, "ple_gate"; &pe, &ip, &il_i, &nl, &np_i, &ni)?;
+                self.prep_plain(p, pe, npl, n)?;
+                self.gemm(p, pj, n, self.p(&p.pe2buf), e)?;
+            }
         }
         // GDN state is committed directly; nothing pending for the next step
         let (cm, zero) = (self.ctl_p(CTL_COMMIT), 0i32);
@@ -694,6 +814,18 @@ impl CudaModel {
     /// speculative log), which is the state a prompt-cache snapshot needs.
     pub fn prefill_bulk(&self, toks: &[u32], pos0: usize) -> Result<()> {
         self.ensure_ctx(pos0 + toks.len() + NT_MAX)?;
+        let recurrent = self
+            .layers
+            .iter()
+            .any(|l| matches!(l.mixer, Mixer::Gdn { .. }));
+        if !recurrent && !self.gemm_viable() {
+            // graph chunks leave a GDN commit pending, which only matters for recurrent models;
+            // KV-only models are snapshot-ready either way
+            if pos0 == 0 {
+                self.reset_state()?;
+            }
+            return self.prefill_small(toks, pos0, NT_MAX);
+        }
         if pos0 == 0 {
             self.reset_state()?;
         }
@@ -710,6 +842,20 @@ impl CudaModel {
                     self.stream.cu_stream(),
                 )?
             };
+            if let Some((map, off, rb)) = &self.ple_map {
+                let mut raw = vec![0u8; n * rb];
+                for (j, &t) in toks[i..i + n].iter().enumerate() {
+                    let src = off + t as usize * rb;
+                    raw[j * rb..(j + 1) * rb].copy_from_slice(&map[src..src + rb]);
+                }
+                unsafe {
+                    cudarc::driver::result::memcpy_htod_async(
+                        self.p(&p.ple_raw),
+                        &raw,
+                        self.stream.cu_stream(),
+                    )?
+                };
+            }
             self.prefill_chunk(&p, n)?;
             i += n;
         }

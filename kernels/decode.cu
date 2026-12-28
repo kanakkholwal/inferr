@@ -321,7 +321,12 @@ __device__ __forceinline__ void ld8(const float* p, float* v) {
 
 // Builds the int8 matvec input in shared memory. One vectorized load pass into registers: every
 // block runs this before streaming weights, so its latency is paid on every launch.
-template <int K, bool EXT = false>
+// Matvec feature flags, each compiled into its own instantiation (shared branches cost registers):
+#define MVF_GELU 1    // gate/up epilogue uses GELU (Gemma 4)
+#define MVF_EXT 2     // f16 weights, gelu*mul epilogue, optional pre-norm (Gemma 4 per-layer block)
+#define MVF_SCALE 4   // residual scale in the prologue (Gemma 4 layer_output_scale)
+
+template <int K, int F = 0>
 __device__ void prologue(const Pro& p, signed char* xq, float* xd, float* xs, float* red, int t0 = 0, int t1 = NT, bool wout = blockIdx.x == 0) {
     constexpr int CH = K / 8, PER = (CH + 255) / 256;
     const int tid = threadIdx.x;
@@ -355,7 +360,7 @@ __device__ void prologue(const Pro& p, signed char* xq, float* xd, float* xs, fl
 #pragma unroll
                         for (int k = 0; k < 8; k++) v[i][k] += f[i][k];
                     }
-                    if constexpr (EXT) {
+                    if constexpr ((F & (MVF_EXT | MVF_SCALE)) != 0) {
                         if (p.scale != 0.f) {
 #pragma unroll
                             for (int k = 0; k < 8; k++) v[i][k] *= p.scale;
@@ -371,7 +376,7 @@ __device__ void prologue(const Pro& p, signed char* xq, float* xd, float* xs, fl
                 for (int k = 0; k < 8; k++) ss += v[i][k] * v[i][k];
             }
             // nw == null (EXT only): the matvec reads the updated residual itself (Gemma per-layer gate)
-            if (!EXT || p.nw) {
+            if (!(F & MVF_EXT) || p.nw) {
                 const float rn = rsqrtf(block_sum(ss, red) / K + p.eps);
 #pragma unroll
                 for (int i = 0; i < PER; i++) {
@@ -441,9 +446,9 @@ __device__ __forceinline__ void prefetch_row(const Mat& m, int row) {
 }
 
 // bid/nblk: (virtual) block index and count, so the megakernel can run this on a persistent grid.
-// EXT: Gemma 4 extras (f16 weights, gelu*mul epilogue) in a separate instantiation.
-template <int K, bool EXT = false>
+template <int K, int F = 0>
 __device__ void matvec_impl(const Pro& p, const Seg* s, int nseg, int gateup, int bid, int nblk, signed char* smem) {
+    constexpr bool EXT = (F & MVF_EXT) != 0;
     __shared__ float red[32];
     signed char* xq = smem;
     float* xd = (float*)(xq + NT * K);
@@ -462,7 +467,7 @@ __device__ void matvec_impl(const Pro& p, const Seg* s, int nseg, int gateup, in
     }
 #endif
 #ifndef NOPRO
-    prologue<K, EXT>(p, xq, xd, xs, red, 0, NT, bid == 0);
+    prologue<K, F>(p, xq, xd, xs, red, 0, NT, bid == 0);
     __syncthreads();
 #endif
     const XQ x = {(const int*)xq, xd, xs};
@@ -482,7 +487,7 @@ __device__ void matvec_impl(const Pro& p, const Seg* s, int nseg, int gateup, in
             for (int t = 0; t < NT; t++) {
                 const float g = warp_sum(acc[0][t]), u = warp_sum(acc[1][t]);
                 float o;
-                if constexpr (EXT) o = act_glu(g, u, gateup);
+                if constexpr ((F & MVF_GELU) != 0) o = act_glu(g, u, gateup);
                 else o = g / (1.f + __expf(-g)) * u;
                 if (lane == 0) s[0].out[t * s[0].out_stride + r] = o;
             }
@@ -518,7 +523,7 @@ __device__ void matvec_impl(const Pro& p, const Seg* s, int nseg, int gateup, in
 
 // Segment descriptors live in a device table: a by-value array indexed at runtime is copied to
 // per-thread local memory.
-#define MV(KK)     extern "C" __global__ void __launch_bounds__(256) matvec_##KK(Pro p, const Seg* __restrict__ s, int nseg, int gateup) {         extern __shared__ int4 smem4[];         matvec_impl<KK>(p, s, nseg, gateup, blockIdx.x, gridDim.x, (signed char*)smem4);     }     extern "C" __global__ void __launch_bounds__(256) matvecx_##KK(Pro p, const Seg* __restrict__ s, int nseg, int gateup) {         extern __shared__ int4 smem4[];         matvec_impl<KK, true>(p, s, nseg, gateup, blockIdx.x, gridDim.x, (signed char*)smem4);     }
+#define MV(KK)     extern "C" __global__ void __launch_bounds__(256) matvec_##KK(Pro p, const Seg* __restrict__ s, int nseg, int gateup) {         extern __shared__ int4 smem4[];         matvec_impl<KK>(p, s, nseg, gateup, blockIdx.x, gridDim.x, (signed char*)smem4);     }     extern "C" __global__ void __launch_bounds__(256) matvecx_##KK(Pro p, const Seg* __restrict__ s, int nseg, int gateup) {         extern __shared__ int4 smem4[];         matvec_impl<KK, MVF_EXT | MVF_GELU | MVF_SCALE>(p, s, nseg, gateup, blockIdx.x, gridDim.x, (signed char*)smem4);     }     extern "C" __global__ void __launch_bounds__(256) matvecg_##KK(Pro p, const Seg* __restrict__ s, int nseg, int gateup) {         extern __shared__ int4 smem4[];         matvec_impl<KK, MVF_GELU>(p, s, nseg, gateup, blockIdx.x, gridDim.x, (signed char*)smem4);     }     extern "C" __global__ void __launch_bounds__(256) matvecs_##KK(Pro p, const Seg* __restrict__ s, int nseg, int gateup) {         extern __shared__ int4 smem4[];         matvec_impl<KK, MVF_SCALE>(p, s, nseg, gateup, blockIdx.x, gridDim.x, (signed char*)smem4);     }
 MV_LIST
 
 
@@ -529,7 +534,8 @@ MV_LIST
 template <int K>
 __device__ void prep_impl(const Pro& p, signed char* xq, float* xd, float* xs) {
     __shared__ float red[32];
-    prologue<K>(p, xq, xd, xs, red, blockIdx.x, blockIdx.x + 1, true);
+    // all prologue features (Gemma residual scale / no pre-norm): prep is tiny, registers don't matter
+    prologue<K, MVF_EXT | MVF_SCALE>(p, xq, xd, xs, red, blockIdx.x, blockIdx.x + 1, true);
 }
 
 __device__ __forceinline__ void mma_k32(int* c, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {

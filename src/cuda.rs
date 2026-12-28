@@ -349,8 +349,9 @@ struct Kernels {
     _module: Arc<CudaModule>,
     nt: usize,
     matvec: HashMap<usize, CudaFunction>,
-    /// variants with f16 weights + gelu*mul epilogue (Gemma 4 only); separate to keep registers low
-    matvecx: HashMap<usize, (CudaFunction, u32)>,
+    /// Gemma 4 variants, separate instantiations so the shared matvec keeps its registers:
+    /// "x" f16/mul/no-norm/scale/gelu, "g" gelu only, "s" residual scale only
+    matvecv: HashMap<(char, usize), (CudaFunction, u32)>,
     occ: HashMap<usize, u32>,
     prep: HashMap<usize, CudaFunction>,
     mmv: HashMap<usize, (CudaFunction, u32)>,
@@ -396,7 +397,6 @@ pub struct CudaModel {
     /// (file mapping, table byte offset, row bytes) of the per-layer embedding table
     ple_map: Option<(memmap2::Mmap, usize, usize)>,
     ple_raw: CudaSlice<u8>,
-    ple_host: RefCell<cudarc::driver::PinnedHostSlice<u8>>,
     inp_pl: CudaSlice<f32>,
     pl_projbuf: CudaSlice<f32>,
     pebuf: CudaSlice<f32>,
@@ -456,6 +456,23 @@ fn cache_dir() -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
     base.join("inferr").join("ptx")
+}
+
+/// Writes a compiled PTX to the cache and keeps only the newest 48 entries (each kernel source
+/// edit or model shape adds one, ~2-4 MB).
+fn cache_store(path: &std::path::Path, ptx: &str) {
+    let _ = std::fs::create_dir_all(cache_dir());
+    let _ = std::fs::write(path, ptx);
+    if let Ok(rd) = std::fs::read_dir(cache_dir()) {
+        let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, p) in files.into_iter().skip(48) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 fn hash(s: &str) -> u64 {
@@ -717,7 +734,6 @@ impl CudaModel {
             pl_proj,
             pl_norm,
             ple_raw: stream.alloc_zeros::<u8>((nt * ple_rb).max(1))?,
-            ple_host: RefCell::new(unsafe { ctx.alloc_pinned::<u8>((nt * ple_rb).max(1))? }),
             ple_map,
             inp_pl: z((nt * cfg.n_layer * npl).max(1))?,
             pl_projbuf: z((nt * cfg.n_layer * npl).max(1))?,
@@ -810,14 +826,13 @@ impl CudaModel {
                     ..Default::default()
                 };
                 let ptx = compile_ptx_with_opts(src, opts).context("nvrtc compile")?;
-                let _ = std::fs::create_dir_all(cache_dir());
-                let _ = std::fs::write(&path, ptx.to_src());
+                cache_store(&path, &ptx.to_src());
                 ptx
             }
         };
         let module = self.ctx.load_module(ptx)?;
         let mut matvec = HashMap::new();
-        let mut matvecx = HashMap::new();
+        let mut matvecv = HashMap::new();
         let mut occ = HashMap::new();
         let mut prep = HashMap::new();
         let mut mmv = HashMap::new();
@@ -842,15 +857,20 @@ impl CudaModel {
                 occ.insert(k, o);
                 matvec.insert(k, f);
                 if c.n_pl > 0 {
-                    let fx = module.load_function(&format!("matvecx_{k}"))?;
-                    fx.set_attribute(
-                        sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                        smem as i32,
-                    )?;
-                    let ox = fx
-                        .occupancy_max_active_blocks_per_multiprocessor(256, smem, None)?
-                        .max(1);
-                    matvecx.insert(k, (fx, ox));
+                    for v in ['x', 'g', 's'] {
+                        let fx = module.load_function(&format!("matvec{v}_{k}"))?;
+                        fx.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as i32)?;
+                        let ox = fx
+                            .occupancy_max_active_blocks_per_multiprocessor(256, smem, None)?
+                            .max(1);
+                        if verbose {
+                            eprintln!(
+                                "nt={nt} matvec{v} K={k} regs {} blocks/SM {ox}",
+                                fx.num_regs()?
+                            );
+                        }
+                        matvecv.insert((v, k), (fx, ox));
+                    }
                 }
             }
             if nt >= 8 {
@@ -873,7 +893,7 @@ impl CudaModel {
         let k = Rc::new(Kernels {
             nt,
             matvec,
-            matvecx,
+            matvecv,
             occ,
             prep,
             mmv,
@@ -1138,16 +1158,23 @@ impl CudaModel {
             return launch!(self, f, cfg, label; &xq, &xd, &xs, &sp, &nseg, &gu);
         }
         let smem = Self::mv_smem(kn.nt, k) as u32;
-        let ext = f16
-            || pro.mul != 0
-            || (gateup && self.cfg.gelu)
-            || pro.scale != 0.0
-            || (pro.mode == 1 && pro.nw == 0);
-        let (f, occ) = if ext {
+        let full = f16 || pro.mul != 0 || (pro.mode == 1 && pro.nw == 0);
+        let gelu = gateup && self.cfg.gelu;
+        let scale = pro.scale != 0.0;
+        let variant = if full || (gelu && scale) {
+            Some('x')
+        } else if gelu {
+            Some('g')
+        } else if scale {
+            Some('s')
+        } else {
+            None
+        };
+        let (f, occ) = if let Some(v) = variant {
             let (f, o) = kn
-                .matvecx
-                .get(&k)
-                .with_context(|| format!("no matvecx for K={k}"))?;
+                .matvecv
+                .get(&(v, k))
+                .with_context(|| format!("no matvec{v} for K={k}"))?;
             (f, *o)
         } else {
             (
@@ -1925,8 +1952,9 @@ impl CudaModel {
         let Some((map, off, rb)) = &self.ple_map else {
             return Ok(());
         };
-        let mut h = self.ple_host.borrow_mut();
-        let hs = h.as_mut_slice()?;
+        // pageable staging on purpose: the driver copies it before returning, so back-to-back
+        // prefill chunks can't overwrite rows a queued copy hasn't read yet (a pinned buffer did)
+        let mut hs = vec![0u8; toks.len() * rb];
         for (i, &t) in toks.iter().enumerate() {
             let src = off + t as usize * rb;
             hs[i * rb..(i + 1) * rb].copy_from_slice(&map[src..src + rb]);
@@ -1934,7 +1962,7 @@ impl CudaModel {
         unsafe {
             cudarc::driver::result::memcpy_htod_async(
                 self.p(&self.ple_raw),
-                &hs[..toks.len() * rb],
+                &hs,
                 self.stream.cu_stream(),
             )?
         };
@@ -2000,16 +2028,28 @@ impl CudaModel {
     /// Leaves the first generated token in `tok`/`hist[pos0 + toks.len()]`.
     pub fn prefill(&self, toks: &[u32], pos0: usize, nt_max: usize) -> Result<()> {
         self.ensure_ctx(pos0 + toks.len() + NT_MAX)?;
-        if toks.len() > 2 * NT_MAX
-            && self.cfg.n_pl == 0
-            && std::env::var_os("INFERR_NO_GEMM").is_none()
-        {
+        if toks.len() > 2 * NT_MAX && self.gemm_viable() {
             return self.prefill_big(toks, pos0);
         }
         if pos0 == 0 {
             self.reset_state()?;
         }
         self.prefill_small(toks, pos0, nt_max)
+    }
+
+    /// GEMM prefill needs ~fp16 scratch + cuBLAS (~150-300 MB). On a full card (Gemma 4 leaves
+    /// ~100 MB) that spills to system RAM and decode collapses (5.8 tok/s), so graphs are used.
+    pub fn gemm_viable(&self) -> bool {
+        if std::env::var_os("INFERR_NO_GEMM").is_some() {
+            return false;
+        }
+        if self.pf.borrow().is_some() {
+            return true;
+        }
+        self.ctx
+            .mem_get_info()
+            .map(|(free, _)| free > 400 << 20)
+            .unwrap_or(false)
     }
 
     fn prefill_small(&self, toks: &[u32], pos0: usize, nt_max: usize) -> Result<()> {
