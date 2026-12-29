@@ -3,6 +3,12 @@ use cudarc::cublas::{CudaBlas, sys as bsys};
 
 const SRC_P: &str = include_str!("../../kernels/prefill.cu");
 const TQ: u32 = 8;
+/// Largest prefill chunk: past ~2k tokens the dequant is amortized and buffers only cost VRAM.
+const NP_MAX: usize = 2048;
+/// fp16 dequant scratch cap (elements); larger weights are dequantized and multiplied in row
+/// slices. High on purpose: slicing Gemma 4's 27M-element matrices into 8M pieces made its GEMMs
+/// 1.5x slower (smaller M per call), so it only kicks in for bigger models.
+const SCRATCH_MAX: usize = 32 << 20;
 const KC: usize = 32;
 
 #[repr(C)]
@@ -109,8 +115,8 @@ pub(super) struct Prefill {
     gconv: CudaSlice<f32>,
     gout: CudaSlice<f32>,
     qbuf: CudaSlice<f32>,
+    /// Gemma 4 per-layer inputs; the projection is written here and normalized in place
     inp_pl: CudaSlice<f32>,
-    pl_projbuf: CudaSlice<f32>,
     pebuf: CudaSlice<f32>,
     pe2buf: CudaSlice<f32>,
     ple_raw: CudaSlice<u8>,
@@ -139,7 +145,6 @@ impl Prefill {
             + b(&self.gout)
             + b(&self.qbuf)
             + b(&self.inp_pl)
-            + b(&self.pl_projbuf)
             + b(&self.pebuf)
             + b(&self.pe2buf)
             + b(&self.ple_raw)
@@ -249,13 +254,19 @@ impl CudaModel {
             .max(c.gdn_conv_dim() + c.gdn_v_dim() + 2 * c.gdn_vheads);
             let ple_rb = self.ple_map.as_ref().map_or(0, |m| m.2);
             let (free, _) = self.ctx.mem_get_info()?;
-            let free = free.saturating_sub(2 * wmax);
-            let np: usize = crate::settings::get().prefill_chunk.unwrap_or_else(|| {
-                [512usize, 256, 128, 64]
-                    .into_iter()
-                    .find(|&n| n * per_tok + GEMM_RESERVE < free)
-                    .unwrap_or(32)
-            });
+            let free = free.saturating_sub(2 * wmax.min(SCRATCH_MAX));
+            // Each chunk re-dequantizes every weight, so use what fits (Gemma 4: 256 -> 1024-token
+            // chunks took prefill 1184 -> 1496 tok/s). Stay inside measured free VRAM: Windows
+            // would page an overcommit, Linux fails the allocation. Powers of two: cuBLAS ran
+            // N=320 1.5x slower than N=256.
+            let fit = free.saturating_sub(GEMM_RESERVE) / per_tok.max(1);
+            let np: usize = crate::settings::get()
+                .prefill_chunk
+                .unwrap_or(if fit >= 64 {
+                    prev_pow2(fit).min(NP_MAX)
+                } else {
+                    32
+                });
             if crate::settings::get().verbose {
                 eprintln!(
                     "prefill chunk {np} tokens ({} KiB/token buffers, {} MiB free)",
@@ -270,7 +281,7 @@ impl CudaModel {
             let h = |n: usize| st.alloc_zeros::<u16>(n);
             let p = Prefill {
                 k,
-                scratch: h(wmax)?,
+                scratch: h(wmax.min(SCRATCH_MAX))?,
                 tmp16: h(np * rmax)?,
                 // fp16 accumulation runs at 2x the fp32-accumulate rate on GeForce tensor cores (llama.cpp's default too)
                 f16acc: !crate::settings::get().gemm_f32,
@@ -285,7 +296,6 @@ impl CudaModel {
                 gout: z(np * c.gdn_v_dim().max(1))?,
                 qbuf: z(np * c.q_dim())?,
                 inp_pl: z((np * c.n_layer * c.n_pl).max(1))?,
-                pl_projbuf: z((np * c.n_layer * c.n_pl).max(1))?,
                 pebuf: z((np * c.n_pl).max(1))?,
                 pe2buf: z(np * e)?,
                 ple_raw: st.alloc_zeros::<u8>((np * ple_rb).max(1))?,
@@ -320,10 +330,26 @@ impl CudaModel {
         let per_tok = 2 * (kmax + c.q_dim().max(c.gdn_v_dim()).max(e) + c.n_ff)
             + 2 * c.n_ff
             + 4 * (4 * e + proj_w + c.gdn_conv_dim() + c.gdn_v_dim() + c.q_dim())
-            + 4 * (2 * c.n_layer * c.n_pl + c.n_pl + e)
+            + 4 * (c.n_layer * c.n_pl + c.n_pl + e)
             + ple_rb
-            + 2 * rmax;
+            + 2 * rmax
+            + self.swa_bytes_per_slot();
         (per_tok, wmax)
+    }
+
+    /// K+V bytes one extra slot adds across all sliding-window rings (they grow with the chunk).
+    fn swa_bytes_per_slot(&self) -> usize {
+        self.layers
+            .iter()
+            .filter_map(|l| match &l.mixer {
+                Mixer::Attn {
+                    kv: Some(kv),
+                    swa: true,
+                    ..
+                } => Some(kv.borrow().kvd * 4),
+                _ => None,
+            })
+            .sum()
     }
 
     /// (largest weight element count, largest row count) over every matrix the GEMM path dequantizes.
@@ -402,81 +428,70 @@ impl CudaModel {
         out16: bool,
     ) -> Result<()> {
         let (rows, k) = (w.mat.rows as usize, w.mat.k as usize);
-        let xh = self.p(&p.xh);
-        let nb = rows * k / 256;
-        let sc = self.p(&p.scratch);
-        // warp per superblock
-        let cfg = LaunchConfig {
-            grid_dim: ((nb as u32).div_ceil(8), 1, 1),
-            block_dim: (256, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        launch!(self, &p.k.f["deq_f16"], cfg, "deq"; &w.mat, &sc)?;
+        let (xh, sc) = (self.p(&p.xh), self.p(&p.scratch));
         let (a32, b32) = (1f32, 0f32);
         let (a16, b16) = (0x3C00u16, 0u16);
-        let (alpha, beta, ctype, comp, cptr, ld): (
-            *const std::ffi::c_void,
-            *const std::ffi::c_void,
-            _,
-            _,
-            u64,
-            usize,
-        ) = if out16 {
-            let (al, be): (*const std::ffi::c_void, *const std::ffi::c_void) = if f16acc {
-                (&a16 as *const u16 as _, &b16 as *const u16 as _)
-            } else {
-                (&a32 as *const f32 as _, &b32 as *const f32 as _)
-            };
-            let comp = if f16acc {
-                bsys::cublasComputeType_t::CUBLAS_COMPUTE_16F
-            } else {
-                bsys::cublasComputeType_t::CUBLAS_COMPUTE_32F
-            };
-            (al, be, bsys::cudaDataType::CUDA_R_16F, comp, out, ldc)
-        } else if f16acc {
-            (
-                &a16 as *const u16 as _,
-                &b16 as *const u16 as _,
-                bsys::cudaDataType::CUDA_R_16F,
-                bsys::cublasComputeType_t::CUBLAS_COMPUTE_16F,
-                self.p(&p.tmp16),
-                rows,
-            )
+        let (h16, h32) = (
+            bsys::cudaDataType::CUDA_R_16F,
+            bsys::cudaDataType::CUDA_R_32F,
+        );
+        let (c16, c32) = (
+            bsys::cublasComputeType_t::CUBLAS_COMPUTE_16F,
+            bsys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+        );
+        // C target: fp16 `out`, fp16 staging in tmp16 (converted after), or f32 `out`
+        let staged = f16acc && !out16;
+        let (cbase, ld, ctype, esz) = if out16 {
+            (out, ldc, h16, 2)
+        } else if staged {
+            (self.p(&p.tmp16), rows, h16, 2)
         } else {
-            (
-                &a32 as *const f32 as _,
-                &b32 as *const f32 as _,
-                bsys::cudaDataType::CUDA_R_32F,
-                bsys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                out,
-                ldc,
-            )
+            (out, ldc, h32, 4)
         };
-        unsafe {
-            cudarc::cublas::result::gemm_ex(
-                *p.k.blas.handle(),
-                bsys::cublasOperation_t::CUBLAS_OP_T,
-                bsys::cublasOperation_t::CUBLAS_OP_N,
-                rows as i32,
-                n as i32,
-                k as i32,
-                alpha,
-                sc as *const _,
-                bsys::cudaDataType::CUDA_R_16F,
-                k as i32,
-                xh as *const _,
-                bsys::cudaDataType::CUDA_R_16F,
-                k as i32,
-                beta,
-                cptr as *mut _,
-                ctype,
-                ld as i32,
-                comp,
-                bsys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-            )?;
-        }
-        if f16acc && !out16 {
+        let (alpha, beta, comp): (*const std::ffi::c_void, *const std::ffi::c_void, _) = if f16acc {
+            (&a16 as *const u16 as _, &b16 as *const u16 as _, c16)
+        } else {
+            (&a32 as *const f32 as _, &b32 as *const f32 as _, c32)
+        };
+        let slice = (SCRATCH_MAX / k).clamp(1, rows);
+        let mut r0 = 0;
+        while r0 < rows {
+            let r = slice.min(rows - r0);
+            let sub = w.mat.rows_slice(r0, r);
+            // warp per superblock
+            let cfg = LaunchConfig {
+                grid_dim: (((r * k / 256) as u32).div_ceil(8), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            launch!(self, &p.k.f["deq_f16"], cfg, "deq"; &sub, &sc)?;
+            unsafe {
+                cudarc::cublas::result::gemm_ex(
+                    *p.k.blas.handle(),
+                    bsys::cublasOperation_t::CUBLAS_OP_T,
+                    bsys::cublasOperation_t::CUBLAS_OP_N,
+                    r as i32,
+                    n as i32,
+                    k as i32,
+                    alpha,
+                    sc as *const _,
+                    h16,
+                    k as i32,
+                    xh as *const _,
+                    h16,
+                    k as i32,
+                    beta,
+                    (cbase + (r0 * esz) as u64) as *mut _,
+                    ctype,
+                    ld as i32,
+                    comp,
+                    bsys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                )?;
+            }
             self.mark("gemm")?;
+            r0 += r;
+        }
+        if staged {
             let (ri, ni, li) = (rows as i32, n as i32, ldc as i32);
             let cfg = LaunchConfig {
                 grid_dim: (((rows * n) as u32).div_ceil(256), 1, 1),
@@ -484,9 +499,9 @@ impl CudaModel {
                 shared_mem_bytes: 0,
             };
             let t16 = self.p(&p.tmp16);
-            return launch!(self, &p.k.f["h2f_strided"], cfg, "h2f"; &t16, &ri, &ni, &out, &li);
+            launch!(self, &p.k.f["h2f_strided"], cfg, "h2f"; &t16, &ri, &ni, &out, &li)?;
         }
-        self.mark("gemm")
+        Ok(())
     }
 
     /// Builds the fp16 GEMM input from a residual/norm or plain f32 rows.
@@ -535,9 +550,9 @@ impl CudaModel {
         let npl = c.n_pl;
         if let (Some(plp), Some(pln)) = (&self.pl_proj, &self.pl_norm) {
             self.prep_plain(p, self.p(&p.x[0]), e, n)?;
-            self.gemm(p, plp, n, self.p(&p.pl_projbuf), c.n_layer * npl)?;
+            self.gemm(p, plp, n, self.p(&p.inp_pl), c.n_layer * npl)?;
             let (pj, raw, pw, out) = (
-                self.p(&p.pl_projbuf),
+                self.p(&p.inp_pl),
                 self.p(&p.ple_raw),
                 self.p(pln),
                 self.p(&p.inp_pl),
@@ -952,6 +967,7 @@ impl CudaModel {
         let fresh = self.pf.borrow().is_none();
         let free0 = self.ctx.mem_get_info().map(|m| m.0).unwrap_or(0);
         let p = self.prefill_ctx()?;
+        self.ensure_swa(p.np, pos0)?;
         let mut i = 0;
         while i < toks.len() {
             let n = p.np.min(toks.len() - i);
@@ -993,9 +1009,9 @@ impl CudaModel {
             i += n;
         }
         drop(p);
-        // On a nearly full card, keeping ~120 MB of prefill buffers during decode lets WDDM page
-        // memory out (Gemma 4 decode swung 32-51 tok/s); rebuilding them next prompt costs ~ms.
-        if self.ctx.mem_get_info().map(|m| m.0).unwrap_or(0) < 4 * GEMM_RESERVE {
+        // On a nearly full card, keeping the prefill buffers during decode lets WDDM page memory
+        // out; rebuilding them for the next prompt costs an allocation.
+        if self.ctx.mem_get_info().map(|m| m.0).unwrap_or(0) < PF_RELEASE_BELOW {
             *self.pf.borrow_mut() = None;
         }
         Ok(())
@@ -1034,7 +1050,7 @@ impl CudaModel {
             return true;
         }
         let (per_tok, wmax) = self.prefill_need();
-        let need = 2 * wmax + 64 * per_tok + GEMM_RESERVE;
+        let need = 2 * wmax.min(SCRATCH_MAX) + 64 * per_tok + GEMM_RESERVE;
         let free = self.ctx.mem_get_info().map(|m| m.0).unwrap_or(0);
         if crate::settings::get().verbose {
             eprintln!(
@@ -1074,4 +1090,8 @@ fn mma_attn(hd: usize) -> (u32, u32) {
     let kc = if hd > 256 { 16 } else { 32 };
     let smem = (64 * (hd + 8) + kc * (hd + 8) + kc * (od + 8)) * 2;
     ((hd / od) as u32, smem as u32)
+}
+
+fn prev_pow2(n: usize) -> usize {
+    1 << (usize::BITS - 1 - n.leading_zeros())
 }

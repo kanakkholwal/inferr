@@ -117,6 +117,52 @@ impl CudaModel {
         Ok(())
     }
 
+    /// Grows sliding-window KV rings to hold `window + chunk` positions. A GEMM prefill chunk writes
+    /// all its keys before attention runs, so a smaller ring (window + 64) overwrote keys the
+    /// chunk's earlier tokens still needed (wrong logits past ~300 tokens on LFM3). Live
+    /// positions [pos - window, pos) are remapped, since the slot is position mod capacity.
+    pub fn ensure_swa(&self, chunk: usize, pos: usize) -> Result<()> {
+        let want = self.cfg.n_swa + chunk.max(64);
+        let mut grew = false;
+        for l in &self.layers {
+            if let Mixer::Attn {
+                kv: Some(kv),
+                swa: true,
+                ..
+            } = &l.mixer
+            {
+                let mut kv = kv.borrow_mut();
+                if kv.cap as usize >= want {
+                    continue;
+                }
+                let (old_cap, kvd) = (kv.cap as usize, kv.kvd);
+                let mut nk = vec![0u16; want * kvd];
+                let mut nv = vec![0u16; want * kvd];
+                let (ok, ov) = (
+                    self.stream.clone_dtoh(&kv.kc)?,
+                    self.stream.clone_dtoh(&kv.vc)?,
+                );
+                for q in pos.saturating_sub(self.cfg.n_swa)..pos {
+                    let (src, dst) = ((q % old_cap) * kvd, (q % want) * kvd);
+                    nk[dst..dst + kvd].copy_from_slice(&ok[src..src + kvd]);
+                    nv[dst..dst + kvd].copy_from_slice(&ov[src..src + kvd]);
+                }
+                *kv = Kv {
+                    kc: self.stream.clone_htod(&nk)?,
+                    vc: self.stream.clone_htod(&nv)?,
+                    cap: want as i32,
+                    kvd,
+                };
+                grew = true;
+            }
+        }
+        if grew {
+            self.stream.synchronize()?;
+            self.graphs.borrow_mut().clear();
+        }
+        Ok(())
+    }
+
     /// Copies the sequence state for positions 0..len to host memory. Valid only when every token
     /// is committed (right after `prefill_bulk`); KV prefixes are contiguous thanks to the
     /// position-major layout, rings and GDN state are copied whole.
@@ -161,23 +207,55 @@ impl CudaModel {
     pub fn restore(&self, s: &Snapshot) -> Result<()> {
         self.ensure_ctx(s.tokens.len() + NT_MAX)?;
         let mut it = s.bufs.iter();
-        let mut put = |ptr: u64| -> Result<()> {
-            let v = it.next().context("snapshot layout mismatch")?;
+        let put = |ptr: u64, v: &Vec<u8>| -> Result<()> {
             unsafe { cudarc::driver::result::memcpy_htod_async(ptr, v, self.stream.cu_stream())? };
             Ok(())
         };
+        let mut next = || it.next().context("snapshot layout mismatch");
+        let len = s.tokens.len();
+        let n_swa = self.cfg.n_swa;
         for l in &self.layers {
             match &l.mixer {
+                Mixer::Attn {
+                    kv: Some(kv),
+                    swa: true,
+                    ..
+                } => {
+                    let kv = kv.borrow();
+                    for dst in [&kv.kc, &kv.vc] {
+                        let v = next()?;
+                        let row = kv.kvd * 2;
+                        let (old_cap, cap) = (v.len() / row, kv.cap as usize);
+                        // the ring may have grown since the snapshot: remap slot = pos mod capacity
+                        let mut ring = vec![0u8; cap * row];
+                        if old_cap == cap {
+                            ring.copy_from_slice(v);
+                        } else {
+                            for q in len.saturating_sub(n_swa)..len {
+                                let (a, b) = ((q % old_cap) * row, (q % cap) * row);
+                                ring[b..b + row].copy_from_slice(&v[a..a + row]);
+                            }
+                        }
+                        unsafe {
+                            cudarc::driver::result::memcpy_htod_async(
+                                self.p(dst),
+                                &ring,
+                                self.stream.cu_stream(),
+                            )?
+                        };
+                        self.stream.synchronize()?;
+                    }
+                }
                 Mixer::Attn { kv: Some(kv), .. } => {
                     let kv = kv.borrow();
-                    put(self.p(&kv.kc))?;
-                    put(self.p(&kv.vc))?;
+                    put(self.p(&kv.kc), next()?)?;
+                    put(self.p(&kv.vc), next()?)?;
                 }
                 Mixer::Attn { kv: None, .. } => {}
-                Mixer::Conv { ring, .. } => put(self.p(ring))?,
+                Mixer::Conv { ring, .. } => put(self.p(ring), next()?)?,
                 Mixer::Gdn { ring, state, .. } => {
-                    put(self.p(ring))?;
-                    put(self.p(state))?;
+                    put(self.p(ring), next()?)?;
+                    put(self.p(state), next()?)?;
                 }
             }
         }

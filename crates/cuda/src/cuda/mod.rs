@@ -28,10 +28,12 @@ const CTL_OUT: usize = 8 + NT_MAX;
 const CTL_LEN: usize = 8 + 2 * NT_MAX;
 /// Initial full-attention KV capacity (tokens); doubles on demand up to max_ctx.
 const KV_INIT: usize = 1024;
-/// VRAM kept free beside GEMM prefill buffers. cuBLAS handle, workspace and lazily loaded kernels
-/// measured ~24 MiB on the 3050 (VERBOSE prints it); the rest is headroom. 160 MiB was a guess
-/// that shrank Gemma 4 prefill chunks to 32 tokens and made dequant 42% of prefill.
-const GEMM_RESERVE: usize = 64 << 20;
+/// VRAM kept free beside GEMM prefill buffers: cuBLAS handle, workspace and lazily loaded kernels
+/// measured 8-24 MiB on the 3050 (VERBOSE prints it). A 160 MiB guess had cut Gemma 4 chunks to
+/// 32 tokens, so every weight was dequantized 32 times per 1000-token prompt.
+const GEMM_RESERVE: usize = 32 << 20;
+/// Below this much free VRAM after a prompt the prefill buffers are released for decode.
+const PF_RELEASE_BELOW: usize = 128 << 20;
 /// Largest tokens-per-step: bounded by matvec shared memory at K = n_ff.
 pub const NT_MAX: usize = 16;
 /// Steps with at least this many tokens use the int8 tensor-core path.
@@ -48,6 +50,28 @@ pub struct Mat {
     dtype: i32,
     rows: i32,
     k: i32,
+}
+
+impl Mat {
+    /// Rows [r0, r0 + n) as their own matrix; rows are contiguous in every weight format.
+    fn rows_slice(&self, r0: usize, n: usize) -> Mat {
+        let (r0, k) = (r0 as u64, self.k as u64);
+        let nb = k / 256;
+        let mut m = *self;
+        m.rows = n as i32;
+        match self.dtype {
+            DT_Q4K => m.q += r0 * nb * 144,
+            DT_Q5K => m.q += r0 * nb * 176,
+            DT_Q6K => {
+                m.q += r0 * nb * 192;
+                m.sc += r0 * nb * 16;
+                m.d += r0 * nb * 2;
+            }
+            DT_F16 => m.q += r0 * k * 2,
+            _ => m.q += r0 * k * 4,
+        }
+        m
+    }
 }
 unsafe impl DeviceRepr for Mat {}
 
