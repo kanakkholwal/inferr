@@ -60,18 +60,48 @@ impl CudaModel {
                     }
                 }
                 DType::Q6K => {
+                    // Repacked into (q, sc, d) planes in slices: building whole planes on the host
+                    // doubled peak RAM for big tensors (Qwen3.5's 521 MB embedding -> ~1 GB).
                     let n = data.len() / 210;
-                    let (mut q, mut sc, mut d) = (
-                        Vec::with_capacity(n * 192),
-                        Vec::with_capacity(n * 16),
-                        Vec::with_capacity(n * 2),
+                    let (bq, bs, bd) = (
+                        stream.alloc_zeros::<u8>(n * 192)?,
+                        stream.alloc_zeros::<u8>(n * 16)?,
+                        stream.alloc_zeros::<u8>(n * 2)?,
                     );
-                    for blk in data.as_chunks::<210>().0 {
-                        q.extend_from_slice(&blk[..192]);
-                        sc.extend_from_slice(&blk[192..208]);
-                        d.extend_from_slice(&blk[208..210]);
+                    *vram += n * 210;
+                    const SLICE: usize = 300_000; // blocks per slice, ~63 MB
+                    let (mut q, mut sc, mut d) = (vec![], vec![], vec![]);
+                    for (si, part) in data.as_chunks::<210>().0.chunks(SLICE).enumerate() {
+                        q.clear();
+                        sc.clear();
+                        d.clear();
+                        for blk in part {
+                            q.extend_from_slice(&blk[..192]);
+                            sc.extend_from_slice(&blk[192..208]);
+                            d.extend_from_slice(&blk[208..210]);
+                        }
+                        let b0 = si * SLICE;
+                        // pageable source: the copy is staged before returning, so the buffers can be reused
+                        unsafe {
+                            use cudarc::driver::result::memcpy_htod_async;
+                            memcpy_htod_async(
+                                ptr(&bq, &stream) + (b0 * 192) as u64,
+                                &q,
+                                stream.cu_stream(),
+                            )?;
+                            memcpy_htod_async(
+                                ptr(&bs, &stream) + (b0 * 16) as u64,
+                                &sc,
+                                stream.cu_stream(),
+                            )?;
+                            memcpy_htod_async(
+                                ptr(&bd, &stream) + (b0 * 2) as u64,
+                                &d,
+                                stream.cu_stream(),
+                            )?;
+                        }
+                        trim_working_set();
                     }
-                    let (bq, bs, bd) = (up(&q)?, up(&sc)?, up(&d)?);
                     let mat = Mat {
                         q: ptr(&bq, &stream),
                         sc: ptr(&bs, &stream),
@@ -222,6 +252,7 @@ impl CudaModel {
                     .map(|t| vec_f32(g, t)[0])
                     .unwrap_or(0.0),
             });
+            trim_working_set();
         }
         let emb = up_mat(g.tensor("token_embd.weight")?, &mut vram)?;
         let out_norm = up_f32(g.tensor("output_norm.weight")?, &mut vram)?;
@@ -314,8 +345,20 @@ impl CudaModel {
             stream,
         };
         m.stream.synchronize()?;
+        trim_working_set();
         m.plan_prefill()?;
         m.kernels(1)?;
         Ok(m)
+    }
+}
+
+/// Drops already-uploaded weight pages from the process working set. The GGUF is memory-mapped, so
+/// uploading touched every page and peak RAM reached the file size (3.3 GB for Qwen3.5); trimming
+/// per layer keeps it near one layer. The pages stay in the OS file cache.
+fn trim_working_set() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }

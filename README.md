@@ -17,6 +17,10 @@ RTX 3050 Laptop (4 GB), Ryzen 7 7435HS, 16 GB RAM, Windows 11. Q4_K_M models, gr
 - `bench/compare.sh`, both engines back to back (2026-12-29). Prefill on the 4 GB card depends on free VRAM at that moment (it sets the chunk size), so ranges are shown; llama.cpp prefill also varies ~30% run to run. Peak VRAM: nvidia-smi delta over a 1000-token prompt + 256 generated tokens.
 - Speculative decoding (n-gram drafts, matches greedy except at rare numerical near-ties): LFM3 code edits 2.1x (~305 tok/s), Gemma 4 1.24-1.4x.
 - Prompt cache: a reused 1000-token prefix restores in 3-12 ms instead of a 0.3-4.7 s prefill.
+- Resources: decode uses under 10% of one CPU core (blocking GPU sync); the server idles at 43-99 MiB
+  RAM and peaks at 264-574 MiB while loading (weights are streamed to the GPU, not kept in RAM).
+- First token: ~55 ms for a 50-token prompt (LFM3), ~100 ms for 34 tokens (Qwen3.5); prompts up to
+  64 tokens run as graph steps, longer ones through GEMM.
 
 ## Supported
 
@@ -43,8 +47,8 @@ when a GPU backend needs VRAM. On Windows they run in a job object, so they exit
 
 | Backend | Does | Runs on | Speed (Ryzen 7 7435HS) |
 |---|---|---|---|
-| `inferr-whisper` | speech-to-text (whisper.cpp) | CPU | 8 s clip in 4.3 s (Whisper small) |
-| `inferr-kokoro` | text-to-speech (Kokoro-82M, ONNX Runtime, GPL-free G2P) | CPU | ~2x real time |
+| `inferr-whisper` | speech-to-text (whisper.cpp; encoder window sized to the clip) | CPU | 9 s clip in 3.7 s (Whisper small) |
+| `inferr-kokoro` | text-to-speech (Kokoro-82M, ONNX Runtime, GPL-free G2P); streams per sentence | CPU | ~4x real time, first audio ~0.6 s |
 | `inferr-llamacpp` | chat, and images with an `mmproj` (tested: LFM3-VL-2B), for any model llama.cpp runs | any llama.cpp build | llama.cpp's |
 
 Each model is a YAML file in the models folder (default `%LOCALAPPDATA%\inferr\models`):
@@ -104,7 +108,7 @@ serve -m model.gguf [--models DIR] [--port 8090] [-c 8192] [--idle-secs 300]
 | `GET /v1/models` | all configured models |
 | `POST /v1/chat/completions` (SSE streaming) | native CUDA LLM |
 | `POST /v1/audio/transcriptions` (multipart; json, text, verbose_json) | `transcript` backends |
-| `POST /v1/audio/speech` (returns WAV) | `tts` backends |
+| `POST /v1/audio/speech` (WAV; `stream: true` or `response_format: pcm` streams per sentence) | `tts` backends |
 
 Environment:
 
@@ -116,6 +120,8 @@ Environment:
 | `INFERR_NP` | Prefill chunk size (default sized to free VRAM) |
 | `VERBOSE=1` | Print kernel and buffer choices |
 | `INFERR_WHISPER_THREADS` | Whisper CPU threads (default: physical cores) |
+| `INFERR_WHISPER_FULL_CTX=1` | Whisper encodes the full 30 s window (slower, most robust) |
+| `INFERR_SPIN=1` | Spin-wait on GPU syncs (one CPU core busy) instead of blocking |
 
 CLI flags: `--chat` (chat format), `--bos` (BOS on raw prompts), `--sizes` (spec verify widths),
 `--prof` (per-kernel profile). `inferr tmpl` compares the built-in chat format with the GGUF's own.

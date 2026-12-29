@@ -39,7 +39,7 @@ impl CudaModel {
     }
 
     /// Largest chunk the sliding-window rings can take without overwriting live keys.
-    fn swa_room(&self) -> usize {
+    pub(in crate::cuda) fn swa_room(&self) -> usize {
         self.layers
             .iter()
             .filter_map(|l| match &l.mixer {
@@ -136,7 +136,18 @@ impl CudaModel {
         Ok(k)
     }
 
-    pub(in crate::cuda) fn prefill_ctx(&self) -> Result<std::cell::RefMut<'_, Prefill>> {
+    /// Prefill buffers for chunks of up to `tokens` (at most the planned chunk). Sized to the prompt,
+    /// not the plan: LFM3's 2048-token plan held ~280 MB for a 900-token prompt and lifted peak VRAM
+    /// above llama.cpp's. Chunk boundaries still follow the plan, so outputs do not change.
+    pub(in crate::cuda) fn prefill_ctx(
+        &self,
+        tokens: usize,
+    ) -> Result<std::cell::RefMut<'_, Prefill>> {
+        let plan = self.np.get().min(self.swa_room());
+        let want = tokens.next_power_of_two().clamp(64, plan.max(64));
+        if self.pf.borrow().as_ref().is_some_and(|p| p.np < want) {
+            *self.pf.borrow_mut() = None;
+        }
         if self.pf.borrow().is_none() {
             let c = &self.cfg;
             let e = c.n_embd;
@@ -159,7 +170,7 @@ impl CudaModel {
             // would page an overcommit, Linux fails the allocation. Powers of two: cuBLAS ran
             // N=320 1.5x slower than N=256.
             // never past what the sliding-window rings were sized for at load
-            let np = self.np.get().min(self.swa_room());
+            let np = want;
             if crate::settings::get().verbose {
                 eprintln!(
                     "prefill chunk {np} tokens ({} KiB/token buffers, {} MiB free)",

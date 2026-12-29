@@ -192,10 +192,11 @@ impl CudaModel {
         }
         let fresh = self.pf.borrow().is_none();
         let free0 = self.ctx.mem_get_info().map(|m| m.0).unwrap_or(0);
-        let p = self.prefill_ctx()?;
+        let plan = self.np.get().min(self.swa_room());
+        let p = self.prefill_ctx(plan.min(toks.len()))?;
         let mut i = 0;
         while i < toks.len() {
-            let n = p.np.min(toks.len() - i);
+            let n = plan.min(toks.len() - i);
             self.set_pos(pos0 + i)?;
             let v: Vec<i32> = toks[i..i + n].iter().map(|&t| t as i32).collect();
             unsafe {

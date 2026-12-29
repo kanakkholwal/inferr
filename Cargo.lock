@@ -693,6 +693,7 @@ dependencies = [
  "minijinja",
  "minijinja-contrib",
  "regex-lite",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
