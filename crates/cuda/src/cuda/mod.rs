@@ -13,7 +13,12 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-const SRC: &str = include_str!("../../kernels/decode.cu");
+// decode kernels: matvec paths first (they define the XQ/Seg types the ops reuse)
+const SRC: &str = concat!(
+    include_str!("../../kernels/decode_matvec.cu"),
+    "\n",
+    include_str!("../../kernels/decode_ops.cu")
+);
 const COMMON: &str = include_str!("../../kernels/common.cuh");
 const DT_F16: i32 = 1;
 const DT_Q4K: i32 = 12;

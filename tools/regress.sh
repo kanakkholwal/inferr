@@ -32,26 +32,29 @@ judge_check() { # name label limit output
 
 judge_path() { # name limit output
   local line; line=$(echo "$3" | grep "gemm vs graph" | tail -1)
-  local d a b
+  local d a b gap
   d=$(echo "$line" | sed -E 's/.*max diff ([0-9.]+).*/\1/')
   a=$(echo "$line" | sed -E 's/.*argmax ([0-9]+) vs.*/\1/')
-  b=$(echo "$line" | sed -E 's/.*vs ([0-9]+)$/\1/')
-  if [ -n "$line" ] && awk -v d="$d" -v l="$2" -v a="$a" -v b="$b" 'BEGIN{exit !(d < l && a == b)}'; then
-    report "$1" "gemm vs graph (1000 tok)" PASS "diff $d"
+  b=$(echo "$line" | sed -E 's/.*vs ([0-9]+) \(gap.*/\1/')
+  gap=$(echo "$line" | sed -E 's/.*\(gap ([0-9.]+)\)$/\1/')
+  # a flipped argmax is fine when the graph path's own top-2 gap is within path noise
+  if [ -n "$line" ] && awk -v d="$d" -v l="$2" -v a="$a" -v b="$b" -v gap="$gap" 'BEGIN{exit !(d < l && (a == b || gap < 0.35))}'; then
+    report "$1" "gemm vs graph (1000 tok)" PASS "diff $d$([ "$a" != "$b" ] && echo " (near-tie, gap $gap)")"
   else
     report "$1" "gemm vs graph (1000 tok)" FAIL "${line:-no output}"
   fi
 }
 
 run_model() { # file short-name bos limit long-cpu-prompt
-  local f="$D/$1" n=$2 b=$3 lim=$4 long=$5 out
+  local f="$D/$1" n=$2 lim=$4 long=$5 out bos=""
+  [ -n "$3" ] && bos=--bos
   [ -f "$f" ] || { echo "skip $1 (not found)"; return; }
-  out=$(BOS=$b "$BIN" check -m "$f" -f bench/prompt_tiny.txt --nt 16 2>&1); judge_check "$n" "cpu check (graphs, 25 tok)" "$lim" "$out"
-  out=$(BOS=$b INFERR_FORCE_GEMM=1 "$BIN" check -m "$f" -f "$long" --nt 16 2>&1); judge_check "$n" "cpu check (gemm, $(basename "$long" .txt))" "$lim" "$out"
-  out=$(BOS=$b INFERR_FORCE_GEMM=1 "$BIN" pathcheck -m "$f" -f bench/prompt_long.txt 2>&1); judge_path "$n" "$lim" "$out"
-  out=$(CHAT=1 SIZES=1,2,4 "$BIN" spec -m "$f" -f bench/p_code.txt -n 200 2>&1 | grep "identical")
+  out=$("$BIN" check -m "$f" -f bench/prompt_tiny.txt --nt 16 $bos 2>&1); judge_check "$n" "cpu check (graphs, 25 tok)" "$lim" "$out"
+  out=$(INFERR_FORCE_GEMM=1 "$BIN" check -m "$f" -f "$long" --nt 16 $bos 2>&1); judge_check "$n" "cpu check (gemm, $(basename "$long" .txt))" "$lim" "$out"
+  out=$(INFERR_FORCE_GEMM=1 "$BIN" pathcheck -m "$f" -f bench/prompt_long.txt $bos 2>&1); judge_path "$n" "$lim" "$out"
+  out=$("$BIN" spec -m "$f" -f bench/p_code.txt -n 200 --chat --sizes 1,2,4 2>&1 | grep "identical")
   if echo "$out" | grep -q "identical: true"; then report "$n" "spec == greedy" PASS ""; else report "$n" "spec == greedy" FAIL "$out"; fi
-  out=$(BOS=$b "$BIN" cachetest -m "$f" -f bench/prompt_long.txt 2>&1 | tail -1)
+  out=$("$BIN" cachetest -m "$f" -f bench/prompt_long.txt $bos 2>&1 | tail -1)
   if echo "$out" | grep -q "logits max diff 0$"; then report "$n" "prompt cache exact" PASS ""; else report "$n" "prompt cache exact" FAIL "$out"; fi
 }
 

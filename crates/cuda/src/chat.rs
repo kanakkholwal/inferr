@@ -11,7 +11,7 @@ pub enum ChatFormat {
     Builtin(Arch),
     /// The GGUF's own `tokenizer.chat_template` (Jinja), for families without a built-in.
     Jinja {
-        env: Environment<'static>,
+        env: Box<Environment<'static>>,
         bos: String,
         eos: String,
     },
@@ -31,7 +31,7 @@ impl ChatFormat {
             .to_string();
         let name = |id: Option<u32>| id.map(|i| tok.decode(&[i])).unwrap_or_default();
         Ok(ChatFormat::Jinja {
-            env: jinja_env(src)?,
+            env: Box::new(jinja_env(src)?),
             bos: name(tok.bos),
             eos: name(tok.eos),
         })

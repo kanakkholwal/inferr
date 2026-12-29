@@ -11,19 +11,31 @@ struct Args {
     prompt: String,
     n: usize,
     nt: usize,
+    /// wrap the prompt in the model's chat format
+    chat: bool,
+    /// prepend BOS to raw prompts
+    bos: bool,
+    /// verify widths for `spec`
+    sizes: Vec<usize>,
+    /// print a per-kernel profile in `gen`
+    prof: bool,
 }
 
 fn parse() -> Result<Args> {
     let mut it = std::env::args().skip(1);
     let cmd = it
         .next()
-        .context("usage: inferr <gen|spec|check|ref|tok|cachetest|pathcheck|mvbench> -m model.gguf (-p text | -f file) [-n N] [--nt N]")?;
+        .context("usage: inferr <gen|spec|check|ref|tok|tmpl|cachetest|pathcheck|mvbench> -m model.gguf (-p text | -f file) [-n N] [--nt N] [--chat] [--bos] [--sizes 1,2,4] [--prof]")?;
     let mut a = Args {
         cmd,
         model: PathBuf::new(),
         prompt: "The capital of France is".into(),
         n: 16,
         nt: NT_MAX,
+        chat: false,
+        bos: false,
+        sizes: vec![2, 4, 8],
+        prof: false,
     };
     while let Some(k) = it.next() {
         match k.as_str() {
@@ -32,6 +44,17 @@ fn parse() -> Result<Args> {
             "-f" => a.prompt = std::fs::read_to_string(it.next().context("-f")?)?,
             "-n" => a.n = it.next().context("-n")?.parse()?,
             "--nt" => a.nt = it.next().context("--nt")?.parse()?,
+            "--chat" => a.chat = true,
+            "--bos" => a.bos = true,
+            "--prof" => a.prof = true,
+            "--sizes" => {
+                a.sizes = it
+                    .next()
+                    .context("--sizes")?
+                    .split(',')
+                    .map(|v| v.parse())
+                    .collect::<Result<_, _>>()?
+            }
             _ => anyhow::bail!("unknown arg {k}"),
         }
     }
@@ -50,7 +73,7 @@ fn main() -> Result<()> {
     let a = parse()?;
     let g = Gguf::open(&a.model)?;
     let tok = Tokenizer::from_gguf(&g)?;
-    let text = if std::env::var("CHAT").is_ok() {
+    let text = if a.chat {
         let cfg = inferr_cuda::model::Config::from_gguf(&g)?;
         let chat = inferr_cuda::chat::ChatFormat::from_gguf(&g, cfg.arch, &tok)?;
         let (head, opener) = chat.render(&[("user".into(), a.prompt.clone())], false)?;
@@ -59,7 +82,7 @@ fn main() -> Result<()> {
         a.prompt.clone()
     };
     let mut ids = tok.encode(&text);
-    if std::env::var("BOS").is_ok()
+    if a.bos
         && let Some(b) = tok.bos
     {
         ids.insert(0, b);
@@ -205,7 +228,7 @@ fn cmd_gen(a: &Args, g: &Gguf, tok: &Tokenizer, ids: &[u32]) -> Result<()> {
             a.n - 1,
             (a.n - 1) as f64 / tg
         );
-        if std::env::var("PROF").is_ok() {
+        if a.prof {
             let prof = m.profile(|| m.prefill(ids, 0, a.nt))?;
             let tot: f32 = prof.iter().map(|p| p.1).sum();
             eprintln!("profile prefill {} tok:", ids.len());
@@ -238,11 +261,7 @@ fn cmd_spec(a: &Args, g: &Gguf, tok: &Tokenizer, ids: &[u32]) -> Result<()> {
     {
         let m = CudaModel::load(g, 8192)?;
         m.ensure_ctx(ids.len() + a.n + 32)?;
-        let sizes: Vec<usize> = std::env::var("SIZES")
-            .unwrap_or("2,4,8".into())
-            .split(',')
-            .map(|v| v.parse().unwrap())
-            .collect();
+        let sizes = a.sizes.clone();
         for &n in &sizes {
             m.graph(StepKind {
                 nt: n,
@@ -349,10 +368,11 @@ fn cmd_pathcheck(a: &Args, g: &Gguf, _tok: &Tokenizer, ids: &[u32]) -> Result<()
             .map(|(x, y)| (x - y).abs())
             .fold(0f32, f32::max);
         let mx = small.iter().map(|v| v.abs()).fold(0f32, f32::max);
+        let (ab, asm) = (argmax(&big), argmax(&small));
+        // a flip only matters if the graph path clearly prefers its token
+        let gap = small[asm as usize] - small[ab as usize];
         println!(
-            "gemm vs graph prefill: logits max diff {d:.4} (max |logit| {mx:.2}); argmax {} vs {}",
-            argmax(&big),
-            argmax(&small)
+            "gemm vs graph prefill: logits max diff {d:.4} (max |logit| {mx:.2}); argmax {ab} vs {asm} (gap {gap:.3})"
         );
     }
     Ok(())

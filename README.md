@@ -77,10 +77,10 @@ cargo build --release
 ```sh
 # generate
 inferr gen -m model.gguf -p "Explain KV caching" -n 256
-CHAT=1 inferr gen -m model.gguf -f prompt.txt -n 256     # apply the model's chat template
+inferr gen -m model.gguf -f prompt.txt -n 256 --chat     # apply the model's chat format
 
 # speculative vs greedy benchmark (checks outputs match)
-CHAT=1 inferr spec -m model.gguf -f bench/p_code.txt -n 200
+inferr spec -m model.gguf -f bench/p_code.txt -n 200 --chat [--sizes 1,2,4]
 
 # correctness against the f32 CPU reference
 inferr check -m model.gguf -f bench/prompt_mid.txt
@@ -100,14 +100,23 @@ Environment:
 
 | Variable | Effect |
 |---|---|
-| `CHAT=1` | Wrap the prompt in the chat template |
-| `BOS=1` | Prepend BOS to raw prompts |
 | `INFERR_CACHE_MB` | Prompt cache size in host RAM (default 256) |
 | `INFERR_NO_GEMM=1` | Force graph prefill |
 | `INFERR_FORCE_GEMM=1` | GEMM prefill even when free VRAM looks too low (testing) |
 | `INFERR_NP` | Prefill chunk size (default sized to free VRAM) |
 | `VERBOSE=1` | Print kernel and buffer choices |
 | `INFERR_WHISPER_THREADS` | Whisper CPU threads (default: physical cores) |
+
+CLI flags: `--chat` (chat format), `--bos` (BOS on raw prompts), `--sizes` (spec verify widths),
+`--prof` (per-kernel profile). `inferr tmpl` compares the built-in chat format with the GGUF's own.
+
+## Testing
+
+```sh
+cargo test --release --workspace   # unit tests + tokenizer parity with llama.cpp (needs the models)
+tools/regress.sh                   # GPU: CPU-reference checks (short + 465-token), GEMM vs graph
+                                   # prefill at 1000 tokens, spec == greedy, prompt cache exact
+```
 
 ## Layout
 
@@ -118,10 +127,10 @@ crates/cuda          native CUDA engine
   src/cuda/load.rs   weight upload and buffers
   src/cuda/kernels.rs  NVRTC compile + PTX cache, kernel tables
   src/cuda/step.rs   decode/verify step graph: one method per mixer (conv, gdn, attn) + ffn
-  src/cuda/prefill.rs  GEMM prefill: same per-mixer split over a chunk
+  src/cuda/prefill/  GEMM prefill: plan + buffers, gemm, per-mixer forward over a chunk
   src/cuda/state.rs  control block, KV growth, snapshots for the prompt cache
   src/settings.rs    every INFERR_* env knob, read once
-  kernels/           common.cuh (shared helpers), decode.cu, prefill.cu
+  kernels/           common.cuh (shared helpers), decode_matvec.cu, decode_ops.cu, prefill.cu
   examples/          bandwidth and GEMM microbenchmarks
 crates/server        OpenAI API: ChatBackend trait (native CUDA or remote gRPC), audio routes,
                      backend manager (lazy start, idle unload, VRAM eviction)
