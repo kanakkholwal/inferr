@@ -45,7 +45,7 @@ when a GPU backend needs VRAM. On Windows they run in a job object, so they exit
 |---|---|---|---|
 | `inferr-whisper` | speech-to-text (whisper.cpp) | CPU | 8 s clip in 4.3 s (Whisper small) |
 | `inferr-kokoro` | text-to-speech (Kokoro-82M, ONNX Runtime, GPL-free G2P) | CPU | ~2x real time |
-| `inferr-llamacpp` | chat (and images with an `mmproj`) for any model llama.cpp runs, via `llama-server` | any llama.cpp build | llama.cpp's |
+| `inferr-llamacpp` | chat, and images with an `mmproj` (tested: LFM3-VL-2B), for any model llama.cpp runs | any llama.cpp build | llama.cpp's |
 
 Each model is a YAML file in the models folder (default `%LOCALAPPDATA%\inferr\models`):
 

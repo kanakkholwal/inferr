@@ -25,7 +25,15 @@ if echo "$models" | grep -q '"backend":"kokoro"' && echo "$models" | grep -q '"b
   echo "$t" | grep -qi "quick brown fox" && ok "speech -> transcription" PASS || ok "speech -> transcription" "FAIL ($t)"
 fi
 code=$(curl -s -o /dev/null -w "%{http_code}" $U/chat/completions -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":[{"type":"text","text":"?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}')
-if echo "$models" | grep -q vision; then :; else [ "$code" = 400 ] && ok "image without vision model -> 400" PASS || ok "image routing" "FAIL ($code)"; fi
+vision=$(grep -l "mmproj:" "${INFERR_MODELS_DIR:-$LOCALAPPDATA/inferr/models}"/*.yaml 2>/dev/null | head -1)
+if [ -n "$vision" ]; then
+  # bench/red_blue.png: left half red, right half blue
+  img=$(base64 -w0 bench/red_blue.png)
+  t=$(curl -s $U/chat/completions -H "Content-Type: application/json" -d "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What two colors are in this image? Answer in a few words.\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,$img\"}}]}],\"max_tokens\":30,\"temperature\":0}" | python -c "import json,sys; print(json.load(sys.stdin)['choices'][0]['message']['content'])" 2>&1)
+  echo "$t" | grep -qi red && echo "$t" | grep -qi blue && ok "image -> vision model" PASS || ok "image -> vision model" "FAIL ($t)"
+else
+  [ "$code" = 400 ] && ok "image without vision model -> 400" PASS || ok "image routing" "FAIL ($code)"
+fi
 taskkill //F //IM serve.exe > /dev/null 2>&1; sleep 1
 left=$(tasklist | grep -ciE "inferr-|llama-server")
 [ "$left" = 0 ] && ok "backends exit with server" PASS || ok "backends exit with server" "FAIL ($left left)"
