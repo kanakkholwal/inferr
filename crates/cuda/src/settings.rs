@@ -21,6 +21,9 @@ pub struct Settings {
     pub attn_scalar: bool,
     /// INFERR_GEMM_F32: fp32 GEMM accumulation everywhere (default fp16 where safe).
     pub gemm_f32: bool,
+    /// INFERR_SPIN: spin-wait on GPU syncs (lowest latency, one CPU core at 100%) instead of
+    /// blocking sync.
+    pub spin: bool,
     /// INFERR_CACHE_MB: prompt-cache budget in host RAM.
     pub cache_mb: usize,
 }
@@ -46,6 +49,7 @@ pub fn get() -> &'static Settings {
         force_gemm: flag("INFERR_FORCE_GEMM"),
         attn_scalar: flag("INFERR_ATTN_SCALAR"),
         gemm_f32: flag("INFERR_GEMM_F32"),
+        spin: flag("INFERR_SPIN"),
         cache_mb: num("INFERR_CACHE_MB").unwrap_or(256),
     })
 }

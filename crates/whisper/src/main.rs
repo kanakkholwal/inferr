@@ -14,6 +14,17 @@ struct Whisper {
     ctx: Arc<Mutex<Option<WhisperContext>>>,
 }
 
+/// Encoder frames for a clip shorter than whisper's 30 s window (1500 frames, 50 per second) plus
+/// ~1.3 s of margin. The encoder is the cost on CPU and always ran the full window: an 8 s clip
+/// paid for 30 s. INFERR_WHISPER_FULL_CTX keeps the full window (best accuracy on hard audio).
+fn audio_ctx(samples: usize) -> Option<i32> {
+    if std::env::var_os("INFERR_WHISPER_FULL_CTX").is_some() {
+        return None;
+    }
+    let frames = (samples * 50).div_ceil(16_000) + 64;
+    (frames < 1500).then_some(frames as i32)
+}
+
 /// Defaults to half the logical CPUs (physical cores on SMT machines): ggml's spinning
 /// worker threads lose throughput when paired on SMT siblings.
 fn threads(n: u32) -> i32 {
@@ -39,6 +50,8 @@ impl Backend for Whisper {
         let path = util::model_file(req.get_ref());
         let mut params = WhisperContextParameters::default();
         params.use_gpu(cfg!(feature = "cuda"));
+        // flash attention only pays on GPU: on CPU ggml's version was slower (9 s clip: 3.7 -> 4.5 s)
+        params.flash_attn(cfg!(feature = "cuda"));
         let res =
             tokio::task::spawn_blocking(move || WhisperContext::new_with_params(&path, params))
                 .await
@@ -96,6 +109,9 @@ fn transcribe(
         p.set_initial_prompt(&r.prompt);
     }
     p.set_temperature(r.temperature);
+    if let Some(ctx) = audio_ctx(pcm.len()) {
+        p.set_audio_ctx(ctx);
+    }
     p.set_print_progress(false);
     p.set_print_realtime(false);
     p.set_print_special(false);
@@ -140,4 +156,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     whisper_rs::install_logging_hooks();
     eprintln!("{}", whisper_rs::print_system_info());
     util::serve("inferr-whisper", Whisper::default(), "127.0.0.1:50051").await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::audio_ctx;
+
+    #[test]
+    fn audio_ctx_tracks_clip_length() {
+        assert_eq!(audio_ctx(16_000 * 8), Some(400 + 64));
+        assert_eq!(audio_ctx(16_000 * 29), None);
+        assert_eq!(audio_ctx(16_000 * 60), None);
+    }
 }

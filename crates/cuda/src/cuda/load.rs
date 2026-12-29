@@ -5,6 +5,22 @@ impl CudaModel {
         let cfg = Config::from_gguf(g)?;
         // Decision (code): keep CUDA lazy module loading. EAGER made first launches fast but loads every
         // cuBLAS kernel into VRAM (~+200 MB); callers warm up instead (Engine::warm_up, gen).
+        if !crate::settings::get().spin {
+            // CUDA's default spin-waits on syncs, pinning a CPU core through decode; blocking sync
+            // costs microseconds per token. Must be set before the primary context is created.
+            unsafe {
+                use cudarc::driver::sys;
+                let mut dev = 0;
+                if sys::cuInit(0) == sys::CUresult::CUDA_SUCCESS
+                    && sys::cuDeviceGet(&mut dev, 0) == sys::CUresult::CUDA_SUCCESS
+                {
+                    let _ = sys::cuDevicePrimaryCtxSetFlags_v2(
+                        dev,
+                        sys::CUctx_flags::CU_CTX_SCHED_BLOCKING_SYNC as u32,
+                    );
+                }
+            }
+        }
         let ctx = CudaContext::new(0)?;
         unsafe { ctx.disable_event_tracking() };
         let stream = ctx.new_stream()?;

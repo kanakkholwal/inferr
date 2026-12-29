@@ -9,6 +9,9 @@ impl CudaModel {
         let s = crate::settings::get();
         let (per_tok, wmax) = self.prefill_need();
         let (free, _) = self.ctx.mem_get_info()?;
+        // Decision (code): size for what is free now, even if the buffers must then be released and
+        // reallocated per prompt. Reserving the release threshold too cut Gemma 4 below the GEMM
+        // path (prefill 1400 -> 230 tok/s) and shrank Qwen3.5's chunks (393 tokens: 452 -> 1093 ms).
         let free = free.saturating_sub(2 * wmax.min(SCRATCH_MAX));
         let mut np = s
             .prefill_chunk

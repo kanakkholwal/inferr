@@ -41,6 +41,10 @@ const GEMM_RESERVE: usize = 32 << 20;
 const PF_RELEASE_BELOW: usize = 128 << 20;
 /// Largest tokens-per-step: bounded by matvec shared memory at K = n_ff.
 pub const NT_MAX: usize = 16;
+/// Prompts up to this length prefill through 16-token graph steps. The GEMM path dequantizes every
+/// weight once per chunk, a fixed cost of about four graph steps on LFM3 and Qwen3.5 (measured
+/// sweep: graphs won below ~60 tokens, lost from ~74).
+pub const GEMM_MIN_TOKENS: usize = 64;
 /// Steps with at least this many tokens use the int8 tensor-core path.
 fn mma_min() -> usize {
     crate::settings::get().mma_min

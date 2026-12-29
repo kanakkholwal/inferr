@@ -704,6 +704,7 @@ dependencies = [
  "loqui-g2p",
  "loqui-kokoro",
  "tokio",
+ "tokio-stream",
  "tonic",
 ]
 

@@ -246,7 +246,7 @@ impl CudaModel {
     /// Leaves the first generated token in `tok`/`hist[pos0 + toks.len()]`.
     pub fn prefill(&self, toks: &[u32], pos0: usize, nt_max: usize) -> Result<()> {
         self.ensure_ctx(pos0 + toks.len() + NT_MAX)?;
-        if toks.len() > 2 * NT_MAX && self.gemm_viable() {
+        if toks.len() > GEMM_MIN_TOKENS && self.gemm_viable() {
             return self.prefill_big(toks, pos0);
         }
         if pos0 == 0 {

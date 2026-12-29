@@ -206,7 +206,7 @@ impl Engine {
             .filter(|&b| b > start && b + NT_MAX <= prompt.len())
             .collect();
         let bulk_end = prompt.len() - NT_MAX.min(prompt.len());
-        if bulk_end > start + 2 * NT_MAX {
+        if bulk_end > start + crate::cuda::GEMM_MIN_TOKENS {
             points.push(bulk_end);
         }
         points.sort();

@@ -90,6 +90,11 @@ impl BackendProcess {
             .into_inner())
     }
 
+    /// Speech as a stream of PCM chunks (`Reply.audio`), as LocalAI's TTSStream.
+    pub async fn tts_stream(&self, req: TtsRequest) -> Result<tonic::Streaming<Reply>> {
+        Ok(self.client.clone().tts_stream(req).await?.into_inner())
+    }
+
     /// Writes the synthesized speech to `req.dst` (a wav path), as LocalAI backends do.
     pub async fn tts(&self, req: TtsRequest) -> Result<()> {
         let r = self.client.clone().tts(req).await?.into_inner();

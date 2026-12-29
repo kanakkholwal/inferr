@@ -8,6 +8,7 @@ edition.workspace = true
 inferr-proto.workspace = true
 tonic.workspace = true
 tokio.workspace = true
+tokio-stream = "0.1"
 anyhow.workspace = true
 loqui-kokoro = "0.4"
 loqui-g2p = "0.4"

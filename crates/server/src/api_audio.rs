@@ -102,11 +102,24 @@ pub async fn speech(State(app): State<Shared>, Json(req): Json<Value>) -> Respon
     let Some(cfg) = app.mgr.pick(req["model"].as_str(), "tts").cloned() else {
         return err(StatusCode::NOT_FOUND, "no text-to-speech model configured");
     };
-    let path = scratch("wav");
     let mut params = std::collections::HashMap::new();
     if let Some(s) = req["speed"].as_f64() {
         params.insert("speed".to_string(), s.to_string());
     }
+    let pcm = req["response_format"].as_str() == Some("pcm");
+    if pcm || req["stream"].as_bool().unwrap_or(false) {
+        let treq = TtsRequest {
+            text: input.to_string(),
+            voice: req["voice"].as_str().unwrap_or("").to_string(),
+            params,
+            ..Default::default()
+        };
+        return match stream_speech(&app, &cfg, treq, !pcm).await {
+            Ok(r) => r,
+            Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        };
+    }
+    let path = scratch("wav");
     let res = async {
         let b = app.mgr.get(&cfg).await?;
         b.tts(TtsRequest {
@@ -125,4 +138,56 @@ pub async fn speech(State(app): State<Shared>, Json(req): Json<Value>) -> Respon
         Ok(wav) => ([(header::CONTENT_TYPE, "audio/wav")], wav).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     }
+}
+
+/// Streams speech sentence by sentence: raw 24 kHz 16-bit PCM (OpenAI `pcm`), or WAV with
+/// unknown-length sizes (0xFFFFFFFF), which players accept for streams.
+async fn stream_speech(
+    app: &Shared,
+    cfg: &crate::registry::ModelCfg,
+    treq: TtsRequest,
+    wav: bool,
+) -> anyhow::Result<Response> {
+    let b = app.mgr.get(cfg).await?;
+    let mut chunks = b.tts_stream(treq).await?;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
+    tokio::spawn(async move {
+        if wav {
+            let _ = tx.send(Ok(wav_stream_header(24_000))).await;
+        }
+        loop {
+            match chunks.message().await {
+                Ok(Some(r)) => {
+                    if tx.send(Ok(r.audio)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    break;
+                }
+            }
+        }
+    });
+    let body = axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let ctype = if wav { "audio/wav" } else { "audio/pcm" };
+    Ok(([(header::CONTENT_TYPE, ctype)], body).into_response())
+}
+
+fn wav_stream_header(rate: u32) -> Vec<u8> {
+    let mut h = Vec::with_capacity(44);
+    h.extend(b"RIFF");
+    h.extend(u32::MAX.to_le_bytes());
+    h.extend(b"WAVEfmt ");
+    h.extend(16u32.to_le_bytes());
+    h.extend(1u16.to_le_bytes());
+    h.extend(1u16.to_le_bytes());
+    h.extend(rate.to_le_bytes());
+    h.extend((rate * 2).to_le_bytes());
+    h.extend(2u16.to_le_bytes());
+    h.extend(16u16.to_le_bytes());
+    h.extend(b"data");
+    h.extend(u32::MAX.to_le_bytes());
+    h
 }
