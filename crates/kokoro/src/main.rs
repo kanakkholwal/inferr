@@ -1,14 +1,14 @@
+use inferr_proto::Backend;
 use inferr_proto::backend::{HealthMessage, ModelOptions, Reply, Result as RpcResult, TtsRequest};
-use inferr_proto::{Backend, util};
+use inferr_proto::util::{self, ModelSlot, ReplyStream, pcm16, sample_rate_reply, wav_header};
 use loqui_g2p::OovFallback;
 use loqui_kokoro::{Blend, Device, Kokoro, KokoroModel, SAMPLE_RATE, post};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use tonic::{Request, Response, Status};
 
 #[derive(Default)]
 struct KokoroBackend {
-    tts: Arc<Mutex<Option<Kokoro>>>,
+    tts: ModelSlot<Kokoro>,
 }
 
 /// `voices_dir:<path>` in ModelOptions.Options overrides the default `<model dir>/voices`.
@@ -40,17 +40,6 @@ fn sentences(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn pcm16(samples: &[f32]) -> Vec<u8> {
-    samples
-        .iter()
-        .flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes())
-        .collect()
-}
-
-/// What tonic's default stubs expect from server-streaming RPCs.
-type ReplyStream =
-    std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Reply, Status>> + Send>>;
-
 fn voice_and_speed(r: &TtsRequest) -> anyhow::Result<(Blend, f32)> {
     let voice = if r.voice.is_empty() {
         "af_heart"
@@ -66,23 +55,8 @@ fn voice_and_speed(r: &TtsRequest) -> anyhow::Result<(Blend, f32)> {
 }
 
 fn wav16(samples: &[f32]) -> Vec<u8> {
-    let data_len = (samples.len() * 2) as u32;
-    let mut out = Vec::with_capacity(44 + data_len as usize);
-    out.extend(b"RIFF");
-    out.extend((36 + data_len).to_le_bytes());
-    out.extend(b"WAVEfmt ");
-    out.extend(16u32.to_le_bytes());
-    out.extend(1u16.to_le_bytes());
-    out.extend(1u16.to_le_bytes());
-    out.extend(SAMPLE_RATE.to_le_bytes());
-    out.extend((SAMPLE_RATE * 2).to_le_bytes());
-    out.extend(2u16.to_le_bytes());
-    out.extend(16u16.to_le_bytes());
-    out.extend(b"data");
-    out.extend(data_len.to_le_bytes());
-    for s in samples {
-        out.extend(((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
-    }
+    let mut out = wav_header(SAMPLE_RATE, Some((samples.len() * 2) as u32));
+    out.extend(pcm16(samples));
     out
 }
 
@@ -108,7 +82,8 @@ impl Backend for KokoroBackend {
                 .map_err(|e| Status::internal(e.to_string()))?;
         match loaded {
             Ok(m) => {
-                *self.tts.lock().unwrap() = Some(Kokoro::new(m, voices, OovFallback::Neural));
+                self.tts
+                    .set(Some(Kokoro::new(m, voices, OovFallback::Neural)));
                 Ok(util::ok("loaded"))
             }
             Err(e) => Ok(util::fail(e.to_string())),
@@ -116,7 +91,7 @@ impl Backend for KokoroBackend {
     }
 
     async fn free(&self, _: Request<HealthMessage>) -> Result<Response<RpcResult>, Status> {
-        *self.tts.lock().unwrap() = None;
+        self.tts.set(None);
         Ok(util::ok("freed"))
     }
 
@@ -125,11 +100,7 @@ impl Backend for KokoroBackend {
         let tts = self.tts.clone();
         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let (blend, speed) = voice_and_speed(&r)?;
-            let guard = tts.lock().unwrap();
-            let k = guard
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("no model loaded"))?;
-            let raw = k.speak_raw(&r.text, &blend, speed)?;
+            let raw = tts.with(|k| k.speak_raw(&r.text, &blend, speed))?;
             let audio =
                 post::normalize_peak(post::trim_silence(&raw, post::TRIM_THRESHOLD), post::PEAK);
             std::fs::write(&r.dst, wav16(&audio))?;
@@ -143,7 +114,7 @@ impl Backend for KokoroBackend {
         })
     }
 
-    /// Speech as 24 kHz mono 16-bit PCM chunks, one per sentence, in `Reply.audio`.
+    /// Announces the rate, then speech as mono 16-bit PCM chunks, one per sentence, in `Reply.audio`.
     async fn tts_stream(&self, req: Request<TtsRequest>) -> Result<Response<ReplyStream>, Status> {
         let r = req.into_inner();
         let tts = self.tts.clone();
@@ -151,12 +122,14 @@ impl Backend for KokoroBackend {
         tokio::task::spawn_blocking(move || {
             let res = (|| -> anyhow::Result<()> {
                 let (blend, speed) = voice_and_speed(&r)?;
-                let guard = tts.lock().unwrap_or_else(|e| e.into_inner());
-                let k = guard
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("no model loaded"))?;
+                if tx
+                    .blocking_send(Ok(sample_rate_reply(SAMPLE_RATE)))
+                    .is_err()
+                {
+                    return Ok(());
+                }
                 for s in sentences(&r.text) {
-                    let raw = k.speak_raw(&s, &blend, speed)?;
+                    let raw = tts.with(|k| k.speak_raw(&s, &blend, speed))?;
                     let audio = post::trim_silence(&raw, post::TRIM_THRESHOLD);
                     let reply = Reply {
                         audio: pcm16(&audio),

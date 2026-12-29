@@ -538,6 +538,7 @@ mod load;
 mod prefill;
 mod state;
 mod step;
+mod weights;
 
 #[cfg(test)]
 mod tests {

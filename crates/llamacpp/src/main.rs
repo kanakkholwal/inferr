@@ -2,10 +2,11 @@
 //! OpenAI endpoint. Covers every architecture llama.cpp supports, any GPU it supports (Vulkan,
 //! Metal, CPU builds) and image input through a multimodal projector (`mmproj`).
 
+use inferr_proto::Backend;
 use inferr_proto::backend::{
     ChatDelta, HealthMessage, ModelOptions, PredictOptions, Reply, Result as RpcResult,
 };
-use inferr_proto::{Backend, util};
+use inferr_proto::util::{self, ReplyStream};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -16,9 +17,8 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
-/// What tonic's default stubs expect from server-streaming RPCs.
-type ReplyStream =
-    std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Reply, Status>> + Send>>;
+/// llama-server loads the model before /health answers; big models on slow disks need minutes.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
 struct Server {
     child: Child,
@@ -53,9 +53,7 @@ fn server_exe(o: &ModelOptions) -> PathBuf {
 
 fn start(o: &ModelOptions) -> anyhow::Result<Server> {
     let model = util::model_file(o);
-    let port = std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port();
+    let port = util::free_port()?;
     let mut cmd = Command::new(server_exe(o));
     cmd.arg("-m").arg(&model).args([
         "--host",
@@ -92,7 +90,7 @@ fn start(o: &ModelOptions) -> anyhow::Result<Server> {
         child,
         url: format!("http://127.0.0.1:{port}"),
     };
-    let deadline = Instant::now() + Duration::from_secs(180);
+    let deadline = Instant::now() + LOAD_TIMEOUT;
     loop {
         if ureq::get(&format!("{}/health", srv.url)).call().is_ok() {
             return Ok(srv);

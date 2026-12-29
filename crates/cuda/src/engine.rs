@@ -169,56 +169,8 @@ impl Engine {
             ..Default::default()
         };
         let t0 = std::time::Instant::now();
-        // continue from committed state when the prompt extends it (chat turns), else restore the
-        // longest cached prefix
-        let mut start = if !self.ctx.is_empty()
-            && self.ctx.len() < prompt.len()
-            && prompt.starts_with(&self.ctx)
-        {
-            self.ctx.len()
-        } else {
-            0
-        };
-        if start == 0 {
-            let best = self
-                .cache
-                .iter()
-                .enumerate()
-                .filter(|(_, (s, _))| {
-                    s.tokens.len() < prompt.len() && prompt.starts_with(&s.tokens)
-                })
-                .max_by_key(|(_, (s, _))| s.tokens.len())
-                .map(|(i, _)| i);
-            if let Some(i) = best {
-                self.clock += 1;
-                self.cache[i].1 = self.clock;
-                self.m.restore(&self.cache[i].0)?;
-                start = self.cache[i].0.tokens.len();
-                st.cached_tokens = start;
-            }
-        }
-        st.reused_tokens = start;
-        // snapshot at caller boundaries and at the end of the bulk (GEMM) part of long prompts
-        let mut points: Vec<usize> = p
-            .cache_points
-            .iter()
-            .copied()
-            .filter(|&b| b > start && b + NT_MAX <= prompt.len())
-            .collect();
-        let bulk_end = prompt.len() - NT_MAX.min(prompt.len());
-        if bulk_end > start + crate::cuda::GEMM_MIN_TOKENS {
-            points.push(bulk_end);
-        }
-        points.sort();
-        points.dedup();
-        for b in points {
-            self.m.prefill_bulk(&prompt[start..b], start)?;
-            start = b;
-            if !self.cache.iter().any(|(s, _)| s.tokens == prompt[..b]) {
-                let snap = self.m.snapshot(&prompt[..b])?;
-                self.cache_put(snap);
-            }
-        }
+        let start = self.reuse_prefix(prompt, &mut st)?;
+        let start = self.prefill_bulk_points(prompt, start, &p.cache_points)?;
         let m = &self.m;
         m.prefill(&prompt[start..], start, NT_MAX)?;
         let mut pos = prompt.len();
@@ -261,17 +213,8 @@ impl Engine {
             } else {
                 vec![]
             };
-            let n = self
-                .sizes
-                .iter()
-                .copied()
-                .find(|&s| s > draft.len())
-                .unwrap_or(1);
-            let mut toks = vec![last];
-            toks.extend_from_slice(&draft[..draft.len().min(n - 1)]);
-            while toks.len() < n {
-                toks.push(*toks.last().unwrap());
-            }
+            let toks = self.step_tokens(last, &draft);
+            let n = toks.len();
             m.ensure_ctx(pos + n + 1)?;
             m.set_step(pos, pending.take(), &toks)?;
             m.graph(StepKind {
@@ -319,6 +262,80 @@ impl Engine {
         // device state now covers ctx (the final emitted token was never fed)
         self.ctx = ctx;
         Ok(st)
+    }
+}
+
+impl Engine {
+    /// Tokens of `prompt` already on the device: committed state the prompt extends (chat turns),
+    /// else the longest cached prefix, restored.
+    fn reuse_prefix(&mut self, prompt: &[u32], st: &mut GenStats) -> Result<usize> {
+        let extends =
+            !self.ctx.is_empty() && self.ctx.len() < prompt.len() && prompt.starts_with(&self.ctx);
+        let mut start = if extends { self.ctx.len() } else { 0 };
+        if start == 0 {
+            let best = self
+                .cache
+                .iter()
+                .enumerate()
+                .filter(|(_, (s, _))| {
+                    s.tokens.len() < prompt.len() && prompt.starts_with(&s.tokens)
+                })
+                .max_by_key(|(_, (s, _))| s.tokens.len())
+                .map(|(i, _)| i);
+            if let Some(i) = best {
+                self.clock += 1;
+                self.cache[i].1 = self.clock;
+                self.m.restore(&self.cache[i].0)?;
+                start = self.cache[i].0.tokens.len();
+                st.cached_tokens = start;
+            }
+        }
+        st.reused_tokens = start;
+        Ok(start)
+    }
+
+    /// Prefills up to each snapshot point (caller boundaries and the end of the bulk GEMM part of
+    /// long prompts), caching a snapshot at each; returns the new start.
+    fn prefill_bulk_points(
+        &mut self,
+        prompt: &[u32],
+        mut start: usize,
+        cache_points: &[usize],
+    ) -> Result<usize> {
+        let mut points: Vec<usize> = cache_points
+            .iter()
+            .copied()
+            .filter(|&b| b > start && b + NT_MAX <= prompt.len())
+            .collect();
+        let bulk_end = prompt.len() - NT_MAX.min(prompt.len());
+        if bulk_end > start + crate::cuda::GEMM_MIN_TOKENS {
+            points.push(bulk_end);
+        }
+        points.sort();
+        points.dedup();
+        for b in points {
+            self.m.prefill_bulk(&prompt[start..b], start)?;
+            start = b;
+            if !self.cache.iter().any(|(s, _)| s.tokens == prompt[..b]) {
+                let snap = self.m.snapshot(&prompt[..b])?;
+                self.cache_put(snap);
+            }
+        }
+        Ok(start)
+    }
+
+    /// `last` plus as much of `draft` as the smallest captured step size fits, padded to that size.
+    fn step_tokens(&self, last: u32, draft: &[u32]) -> Vec<u32> {
+        let n = self
+            .sizes
+            .iter()
+            .copied()
+            .find(|&s| s > draft.len())
+            .unwrap_or(1);
+        let mut toks = vec![last];
+        toks.extend_from_slice(&draft[..draft.len().min(n - 1)]);
+        toks.resize(n, *toks.last().unwrap());
+        toks
     }
 }
 

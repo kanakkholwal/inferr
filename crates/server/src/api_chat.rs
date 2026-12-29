@@ -6,6 +6,7 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
@@ -65,12 +66,14 @@ fn params(req: &Value) -> ChatParams {
 
 /// `model` if it names a chat backend, else the first one (native first when loaded). Requests
 /// with images only go to backends with vision.
-fn pick<'a>(app: &'a Shared, model: Option<&str>, vision: bool) -> Option<&'a dyn ChatBackend> {
-    let ok = |c: &&std::sync::Arc<dyn ChatBackend>| !vision || c.vision();
-    let by_id = model.and_then(|m| app.chats.iter().filter(ok).find(|c| c.id() == m));
-    by_id
-        .or_else(|| app.chats.iter().find(ok))
-        .map(|c| c.as_ref())
+fn pick<'a>(
+    chats: &'a [Arc<dyn ChatBackend>],
+    model: Option<&str>,
+    vision: bool,
+) -> Option<&'a dyn ChatBackend> {
+    let ok = |c: &&Arc<dyn ChatBackend>| !vision || c.vision();
+    let by_id = model.and_then(|m| chats.iter().filter(ok).find(|c| c.id() == m));
+    by_id.or_else(|| chats.iter().find(ok)).map(|c| c.as_ref())
 }
 
 pub async fn chat(State(app): State<Shared>, Json(req): Json<Value>) -> Response {
@@ -78,7 +81,7 @@ pub async fn chat(State(app): State<Shared>, Json(req): Json<Value>) -> Response
         .as_array()
         .map(|a| images(a))
         .unwrap_or_default();
-    let Some(backend) = pick(&app, req["model"].as_str(), !imgs.is_empty()) else {
+    let Some(backend) = pick(&app.chats, req["model"].as_str(), !imgs.is_empty()) else {
         if !imgs.is_empty() {
             return err(
                 StatusCode::BAD_REQUEST,
@@ -147,4 +150,78 @@ pub async fn chat(State(app): State<Shared>, Json(req): Json<Value>) -> Response
         StatusCode::INTERNAL_SERVER_ERROR,
         "chat backend dropped the request",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    struct Fake(&'static str, bool);
+
+    impl ChatBackend for Fake {
+        fn id(&self) -> &str {
+            self.0
+        }
+        fn kind(&self) -> &str {
+            "fake"
+        }
+        fn vision(&self) -> bool {
+            self.1
+        }
+        fn start(&self, _: ChatRequest) -> anyhow::Result<UnboundedReceiver<Event>> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    fn chats() -> Vec<Arc<dyn ChatBackend>> {
+        vec![Arc::new(Fake("native", false)), Arc::new(Fake("vl", true))]
+    }
+
+    #[test]
+    fn pick_by_id_then_first_with_vision_filter() {
+        let c = chats();
+        assert_eq!(pick(&c, Some("vl"), false).unwrap().id(), "vl");
+        assert_eq!(pick(&c, Some("missing"), false).unwrap().id(), "native");
+        assert_eq!(pick(&c, None, true).unwrap().id(), "vl");
+        // a named text-only model cannot take images: fall back to one that can
+        assert_eq!(pick(&c, Some("native"), true).unwrap().id(), "vl");
+        assert!(pick(&c[..1], None, true).is_none());
+        assert!(pick(&[], None, false).is_none());
+    }
+
+    #[test]
+    fn images_and_text_from_content_parts() {
+        let msgs = [
+            json!({"role": "user", "content": "plain"}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "a"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}},
+                {"type": "text", "text": "b"},
+                {"type": "image_url", "image_url": "http://x/y.png"}
+            ]}),
+        ];
+        assert_eq!(
+            images(&msgs),
+            ["data:image/png;base64,AA", "http://x/y.png"]
+        );
+        assert_eq!(
+            content_text(&msgs[1]["content"]),
+            "a
+b"
+        );
+        assert_eq!(content_text(&msgs[0]["content"]), "plain");
+        assert_eq!(content_text(&Value::Null), "");
+    }
+
+    #[test]
+    fn params_defaults_and_aliases() {
+        let p = params(&json!({}));
+        assert_eq!(
+            (p.max_tokens, p.top_k, p.speculative, p.thinking),
+            (1024, 40, true, false)
+        );
+        let p = params(&json!({"max_completion_tokens": 7, "enable_thinking": true}));
+        assert_eq!((p.max_tokens, p.thinking), (7, true));
+    }
 }

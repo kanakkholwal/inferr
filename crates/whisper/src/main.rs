@@ -1,17 +1,18 @@
 mod audio;
 
+use audio::RATE;
+use inferr_proto::Backend;
 use inferr_proto::backend::{
     HealthMessage, ModelOptions, Reply, Result as RpcResult, TranscriptRequest, TranscriptResult,
     TranscriptSegment,
 };
-use inferr_proto::{Backend, util};
-use std::sync::{Arc, Mutex};
+use inferr_proto::util::{self, ModelSlot};
 use tonic::{Request, Response, Status};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 #[derive(Default)]
 struct Whisper {
-    ctx: Arc<Mutex<Option<WhisperContext>>>,
+    ctx: ModelSlot<WhisperContext>,
 }
 
 /// Encoder frames for a clip shorter than whisper's 30 s window (1500 frames, 50 per second) plus
@@ -21,7 +22,7 @@ fn audio_ctx(samples: usize) -> Option<i32> {
     if std::env::var_os("INFERR_WHISPER_FULL_CTX").is_some() {
         return None;
     }
-    let frames = (samples * 50).div_ceil(16_000) + 64;
+    let frames = (samples * 50).div_ceil(RATE as usize) + 64;
     (frames < 1500).then_some(frames as i32)
 }
 
@@ -58,7 +59,7 @@ impl Backend for Whisper {
                 .map_err(|e| Status::internal(e.to_string()))?;
         Ok(match res {
             Ok(ctx) => {
-                *self.ctx.lock().unwrap() = Some(ctx);
+                self.ctx.set(Some(ctx));
                 util::ok("loaded")
             }
             Err(e) => util::fail(e.to_string()),
@@ -66,7 +67,7 @@ impl Backend for Whisper {
     }
 
     async fn free(&self, _: Request<HealthMessage>) -> Result<Response<RpcResult>, Status> {
-        *self.ctx.lock().unwrap() = None;
+        self.ctx.set(None);
         Ok(util::ok("freed"))
     }
 
@@ -85,16 +86,21 @@ impl Backend for Whisper {
 }
 
 fn transcribe(
-    ctx: &Mutex<Option<WhisperContext>>,
+    ctx: &ModelSlot<WhisperContext>,
     r: &TranscriptRequest,
 ) -> anyhow::Result<TranscriptResult> {
     let t0 = std::time::Instant::now();
     let pcm = audio::load_16k_mono(&r.dst)?;
     let t_decode = t0.elapsed();
-    let guard = ctx.lock().unwrap();
-    let ctx = guard
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("no model loaded"))?;
+    ctx.with(|ctx| run(ctx, r, &pcm, t_decode))
+}
+
+fn run(
+    ctx: &WhisperContext,
+    r: &TranscriptRequest,
+    pcm: &[f32],
+    t_decode: std::time::Duration,
+) -> anyhow::Result<TranscriptResult> {
     let mut state = ctx.create_state()?;
     let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     let lang = if r.language.is_empty() {
@@ -117,10 +123,10 @@ fn transcribe(
     p.set_print_special(false);
     p.set_print_timestamps(false);
     let t1 = std::time::Instant::now();
-    state.full(p, &pcm)?;
+    state.full(p, pcm)?;
     eprintln!(
         "whisper: {:.1}s audio, decode {:.2}s, inference {:.2}s ({} threads)",
-        pcm.len() as f32 / 16_000.0,
+        pcm.len() as f32 / RATE as f32,
         t_decode.as_secs_f32(),
         t1.elapsed().as_secs_f32(),
         threads(r.threads)
@@ -146,7 +152,7 @@ fn transcribe(
         segments,
         text: text.trim().to_string(),
         language,
-        duration: pcm.len() as f32 / 16_000.0,
+        duration: pcm.len() as f32 / RATE as f32,
         ..Default::default()
     })
 }
@@ -164,8 +170,9 @@ mod tests {
 
     #[test]
     fn audio_ctx_tracks_clip_length() {
-        assert_eq!(audio_ctx(16_000 * 8), Some(400 + 64));
-        assert_eq!(audio_ctx(16_000 * 29), None);
-        assert_eq!(audio_ctx(16_000 * 60), None);
+        let s = super::RATE as usize;
+        assert_eq!(audio_ctx(s * 8), Some(400 + 64));
+        assert_eq!(audio_ctx(s * 29), None);
+        assert_eq!(audio_ctx(s * 60), None);
     }
 }

@@ -4,7 +4,10 @@ use symphonia::core::errors::Error;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::probe::Hint;
 
-/// Decodes any supported container/codec to mono f32 at 16 kHz (whisper's input rate).
+/// Whisper's input sample rate.
+pub const RATE: u32 = 16_000;
+
+/// Decodes any supported container/codec to mono f32 at [`RATE`].
 pub fn load_16k_mono(path: &str) -> Result<Vec<f32>> {
     let file = std::fs::File::open(path).with_context(|| format!("opening {path}"))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -26,7 +29,7 @@ pub fn load_16k_mono(path: &str) -> Result<Vec<f32>> {
     let track_id = track.id;
     let mut dec =
         symphonia::default::get_codecs().make(&track.codec_params, &Default::default())?;
-    let (mut mono, mut rate) = (Vec::new(), 16_000u32);
+    let (mut mono, mut rate) = (Vec::new(), RATE);
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -52,7 +55,7 @@ pub fn load_16k_mono(path: &str) -> Result<Vec<f32>> {
                 .map(|f| f.iter().sum::<f32>() / ch as f32),
         );
     }
-    Ok(resample(&mono, rate, 16_000))
+    Ok(resample(&mono, rate, RATE))
 }
 
 /// Box-filter then linear interpolation. Crude next to a sinc resampler, but speech

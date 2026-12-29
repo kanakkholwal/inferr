@@ -23,6 +23,10 @@ if echo "$models" | grep -q '"backend":"kokoro"' && echo "$models" | grep -q '"b
   curl -s -o /tmp/inferr_smoke.wav $U/audio/speech -H "Content-Type: application/json" -d '{"input":"The quick brown fox.","voice":"af_heart"}'
   t=$(curl -s $U/audio/transcriptions -F file=@/tmp/inferr_smoke.wav -F response_format=text)
   echo "$t" | grep -qi "quick brown fox" && ok "speech -> transcription" PASS || ok "speech -> transcription" "FAIL ($t)"
+  # streamed WAV: header rate comes from the backend's sample_rate announcement (Kokoro: 24 kHz)
+  curl -s -o /tmp/inferr_smoke_stream.wav $U/audio/speech -H "Content-Type: application/json" -d '{"input":"One. Two.","voice":"af_heart","stream":true}'
+  r=$(python -c "import struct,sys; b=open(sys.argv[1],'rb').read(); print(struct.unpack('<I',b[24:28])[0], len(b))" /tmp/inferr_smoke_stream.wav 2>&1)
+  [ "${r%% *}" = 24000 ] && [ "${r##* }" -gt 20000 ] && ok "speech stream (rate, bytes: $r)" PASS || ok "speech stream" "FAIL ($r)"
 fi
 code=$(curl -s -o /dev/null -w "%{http_code}" $U/chat/completions -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":[{"type":"text","text":"?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}')
 vision=$(grep -l "mmproj:" "${INFERR_MODELS_DIR:-$LOCALAPPDATA/inferr/models}"/*.yaml 2>/dev/null | head -1)

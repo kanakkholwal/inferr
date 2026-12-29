@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tonic::transport::Channel;
 
-pub use inferr_proto::backend;
+pub use inferr_proto::{backend, util};
 
 #[cfg(windows)]
 mod job;
@@ -22,18 +22,11 @@ pub struct BackendProcess {
     client: BackendClient<Channel>,
 }
 
-/// Asks the OS for a free loopback port. Racy in theory, fine for a local supervisor.
-fn free_port() -> Result<u16> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port())
-}
-
 impl BackendProcess {
     /// Starts `exe --addr=127.0.0.1:<port> [args]` (the LocalAI convention) and waits until
     /// Health answers. On Windows the child joins a kill-on-close job object.
     pub async fn spawn(name: &str, exe: &Path, args: &[String], timeout: Duration) -> Result<Self> {
-        let port = free_port()?;
+        let port = inferr_proto::util::free_port()?;
         let addr = format!("127.0.0.1:{port}");
         let mut child = Command::new(exe)
             .arg(format!("--addr={addr}"))

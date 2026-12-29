@@ -8,6 +8,7 @@ edition.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
 prost.workspace = true
+anyhow.workspace = true
 
 [build-dependencies]
 tonic-prost-build = "0.14"

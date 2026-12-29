@@ -8,6 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
+/// Time for a backend process to answer Health; model loading is timed separately by LoadModel.
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+
 struct Slot {
     proc: Arc<BackendProcess>,
     last_used: Instant,
@@ -81,7 +84,7 @@ impl Manager {
             bail!("backend executable {} not found", exe.display());
         }
         let t0 = Instant::now();
-        let proc = BackendProcess::spawn(&cfg.name, &exe, &[], Duration::from_secs(60)).await?;
+        let proc = BackendProcess::spawn(&cfg.name, &exe, &[], START_TIMEOUT).await?;
         let file = cfg.model_file(&self.dir);
         proc.load(ModelOptions {
             model: cfg.parameters.model.clone(),

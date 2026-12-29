@@ -3,7 +3,8 @@ use axum::Json;
 use axum::extract::{Multipart, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use inferr_backends::backend::{TranscriptRequest, TtsRequest};
+use inferr_backends::backend::{TranscriptRequest, TranscriptResult, TtsRequest};
+use inferr_backends::util;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,24 +78,38 @@ pub async fn transcriptions(State(app): State<Shared>, mut form: Multipart) -> R
     };
     match fields.get("response_format").map(|s| s.as_str()) {
         Some("text") => r.text.into_response(),
-        Some("verbose_json") => {
-            let segs: Vec<Value> = r
-                .segments
-                .iter()
-                .map(|s| {
-                    json!({"id": s.id, "start": s.start as f64 / 1e9,
-                "end": s.end as f64 / 1e9, "text": s.text})
-                })
-                .collect();
-            Json(json!({"task": "transcribe", "language": r.language, "duration": r.duration, "text": r.text,
-                "segments": segs}))
-            .into_response()
-        }
+        Some("verbose_json") => Json(verbose_json(&r)).into_response(),
         _ => Json(json!({"text": r.text})).into_response(),
     }
 }
 
-/// OpenAI `POST /v1/audio/speech` ({model, input, voice, speed}); always returns WAV.
+/// OpenAI `verbose_json`: segment times in seconds (LocalAI carries nanoseconds).
+fn verbose_json(r: &TranscriptResult) -> Value {
+    let segs: Vec<Value> = r
+        .segments
+        .iter()
+        .map(|s| json!({"id": s.id, "start": s.start as f64 / 1e9, "end": s.end as f64 / 1e9, "text": s.text}))
+        .collect();
+    json!({"task": "transcribe", "language": r.language, "duration": r.duration, "text": r.text, "segments": segs})
+}
+
+#[derive(Debug, PartialEq)]
+enum SpeechOut {
+    Wav,
+    WavStream,
+    Pcm,
+}
+
+fn speech_out(req: &Value) -> SpeechOut {
+    match (req["response_format"].as_str(), req["stream"].as_bool()) {
+        (Some("pcm"), _) => SpeechOut::Pcm,
+        (_, Some(true)) => SpeechOut::WavStream,
+        _ => SpeechOut::Wav,
+    }
+}
+
+/// OpenAI `POST /v1/audio/speech` ({model, input, voice, speed}): WAV, streamed WAV (`stream: true`)
+/// or raw PCM (`response_format: pcm`, streamed).
 pub async fn speech(State(app): State<Shared>, Json(req): Json<Value>) -> Response {
     let Some(input) = req["input"].as_str() else {
         return err(StatusCode::BAD_REQUEST, "missing input");
@@ -106,15 +121,15 @@ pub async fn speech(State(app): State<Shared>, Json(req): Json<Value>) -> Respon
     if let Some(s) = req["speed"].as_f64() {
         params.insert("speed".to_string(), s.to_string());
     }
-    let pcm = req["response_format"].as_str() == Some("pcm");
-    if pcm || req["stream"].as_bool().unwrap_or(false) {
+    let out = speech_out(&req);
+    if out != SpeechOut::Wav {
         let treq = TtsRequest {
             text: input.to_string(),
             voice: req["voice"].as_str().unwrap_or("").to_string(),
             params,
             ..Default::default()
         };
-        return match stream_speech(&app, &cfg, treq, !pcm).await {
+        return match stream_speech(&app, &cfg, treq, out == SpeechOut::WavStream).await {
             Ok(r) => r,
             Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
         };
@@ -140,8 +155,8 @@ pub async fn speech(State(app): State<Shared>, Json(req): Json<Value>) -> Respon
     }
 }
 
-/// Streams speech sentence by sentence: raw 24 kHz 16-bit PCM (OpenAI `pcm`), or WAV with
-/// unknown-length sizes (0xFFFFFFFF), which players accept for streams.
+/// Streams speech sentence by sentence: raw 16-bit PCM at the backend's rate (OpenAI `pcm`, 24 kHz
+/// for Kokoro), or WAV with unknown-length sizes (0xFFFFFFFF), which players accept for streams.
 async fn stream_speech(
     app: &Shared,
     cfg: &crate::registry::ModelCfg,
@@ -150,10 +165,18 @@ async fn stream_speech(
 ) -> anyhow::Result<Response> {
     let b = app.mgr.get(cfg).await?;
     let mut chunks = b.tts_stream(treq).await?;
+    // the rate must be known before the WAV header; backends that skip the announcement get
+    // LocalAI's default and their first reply is audio
+    let first = chunks.message().await?.unwrap_or_default();
+    let rate = util::sample_rate_of(&first);
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
     tokio::spawn(async move {
         if wav {
-            let _ = tx.send(Ok(wav_stream_header(24_000))).await;
+            let header = util::wav_header(rate.unwrap_or(util::DEFAULT_TTS_RATE), None);
+            let _ = tx.send(Ok(header)).await;
+        }
+        if rate.is_none() && tx.send(Ok(first.audio)).await.is_err() {
+            return;
         }
         loop {
             match chunks.message().await {
@@ -175,19 +198,40 @@ async fn stream_speech(
     Ok(([(header::CONTENT_TYPE, ctype)], body).into_response())
 }
 
-fn wav_stream_header(rate: u32) -> Vec<u8> {
-    let mut h = Vec::with_capacity(44);
-    h.extend(b"RIFF");
-    h.extend(u32::MAX.to_le_bytes());
-    h.extend(b"WAVEfmt ");
-    h.extend(16u32.to_le_bytes());
-    h.extend(1u16.to_le_bytes());
-    h.extend(1u16.to_le_bytes());
-    h.extend(rate.to_le_bytes());
-    h.extend((rate * 2).to_le_bytes());
-    h.extend(2u16.to_le_bytes());
-    h.extend(16u16.to_le_bytes());
-    h.extend(b"data");
-    h.extend(u32::MAX.to_le_bytes());
-    h
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inferr_backends::backend::TranscriptSegment;
+
+    #[test]
+    fn speech_output_modes() {
+        assert_eq!(speech_out(&json!({})), SpeechOut::Wav);
+        assert_eq!(speech_out(&json!({"stream": true})), SpeechOut::WavStream);
+        assert_eq!(
+            speech_out(&json!({"response_format": "pcm"})),
+            SpeechOut::Pcm
+        );
+        assert_eq!(
+            speech_out(&json!({"response_format": "wav", "stream": false})),
+            SpeechOut::Wav
+        );
+    }
+
+    #[test]
+    fn verbose_json_times_in_seconds() {
+        let r = TranscriptResult {
+            text: "hi".into(),
+            segments: vec![TranscriptSegment {
+                id: 0,
+                start: 1_500_000_000,
+                end: 2_000_000_000,
+                text: "hi".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let v = verbose_json(&r);
+        assert_eq!(v["segments"][0]["start"], 1.5);
+        assert_eq!(v["segments"][0]["end"], 2.0);
+    }
 }
