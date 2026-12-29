@@ -104,8 +104,9 @@ pub(super) struct Prefill {
     xh: CudaSlice<u16>,
     /// f32 GEMM inputs produced between matmuls (conv / attention / GDN outputs)
     y32: CudaSlice<f32>,
-    // Decision (code): dequant + cuBLAS fp16. An int8 MMQ kernel straight from quantized weights
-    // reached ~12 TOPS vs cuBLAS ~24 TFLOPS here (267 vs 196 ms for 933 LFM3 tokens); removed, in git.
+    // Decision (code): dequant + cuBLAS fp16. Int8 MMQ straight from K-quant blocks lost twice:
+    // 64x64 tiles ~12 TOPS (LFM3 267 vs 196 ms); 128x128/256 threads 557 vs 400 ms (Qwen3.5, 940
+    // tokens), ~300 ms of it smem staging/unpack with the math stubbed out. First is in 3b1d54f^.
     x: [CudaSlice<f32>; 2],
     fbuf: CudaSlice<f32>,
     obuf: CudaSlice<f32>,

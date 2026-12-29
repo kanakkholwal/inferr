@@ -167,8 +167,7 @@ impl CudaModel {
             let free = free.saturating_sub(2 * wmax.min(SCRATCH_MAX));
             // Each chunk re-dequantizes every weight, so use what fits (Gemma 4: 256 -> 1024-token
             // chunks took prefill 1184 -> 1496 tok/s). Stay inside measured free VRAM: Windows
-            // would page an overcommit, Linux fails the allocation. Powers of two: cuBLAS ran
-            // N=320 1.5x slower than N=256.
+            // would page an overcommit, Linux fails the allocation.
             // never past what the sliding-window rings were sized for at load
             let np = want;
             if crate::settings::get().verbose {
