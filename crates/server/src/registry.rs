@@ -60,18 +60,31 @@ impl ModelCfg {
         if p.is_absolute() { p } else { dir.join(p) }
     }
 
+    /// `inferr-<backend>` beside this exe; with `cuda: true`, `inferr-<backend>-cuda` when built
+    /// (GPU builds are separate binaries: they need the CUDA toolkit and runtime).
     pub fn executable(&self) -> PathBuf {
+        let exe = std::env::current_exe().unwrap_or_default();
+        self.executable_in(exe.parent().unwrap_or(Path::new(".")))
+    }
+
+    fn executable_in(&self, dir: &Path) -> PathBuf {
         let p = PathBuf::from(&self.backend);
         if p.components().count() > 1 || p.extension().is_some() {
             return p;
         }
-        let exe = std::env::current_exe().unwrap_or_default();
-        let dir = exe.parent().unwrap_or(Path::new("."));
-        dir.join(format!(
-            "inferr-{}{}",
-            self.backend,
-            std::env::consts::EXE_SUFFIX
-        ))
+        let name = |suffix: &str| {
+            dir.join(format!(
+                "inferr-{}{suffix}{}",
+                self.backend,
+                std::env::consts::EXE_SUFFIX
+            ))
+        };
+        let gpu = name("-cuda");
+        if self.cuda && gpu.exists() {
+            gpu
+        } else {
+            name("")
+        }
     }
 }
 
@@ -117,5 +130,24 @@ mod tests {
         assert!(c.serves("tts"));
         let p: ModelCfg = serde_yaml_ng::from_str("name: x\nbackend: C:/b/run.exe\n").unwrap();
         assert_eq!(p.executable(), PathBuf::from("C:/b/run.exe"));
+    }
+
+    #[test]
+    fn cuda_prefers_gpu_binary_when_present() {
+        let dir = std::env::temp_dir().join(format!("inferr-reg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c: ModelCfg = serde_yaml_ng::from_str(
+            "name: w
+backend: whisper
+parameters: {model: m.bin}",
+        )
+        .unwrap();
+        let exe = |n: &str| dir.join(format!("{n}{}", std::env::consts::EXE_SUFFIX));
+        assert_eq!(c.executable_in(&dir), exe("inferr-whisper"));
+        c.cuda = true;
+        assert_eq!(c.executable_in(&dir), exe("inferr-whisper"));
+        std::fs::write(exe("inferr-whisper-cuda"), b"").unwrap();
+        assert_eq!(c.executable_in(&dir), exe("inferr-whisper-cuda"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -10,7 +10,9 @@ tonic.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 whisper-rs = "0.16"
+whisper-rs-sys = "0.15"
+libloading = { version = "0.9", optional = true }
 symphonia = { version = "0.5", features = ["mp3", "aac", "isomp4", "flac", "ogg", "vorbis", "wav", "pcm"] }
 
 [features]
-cuda = ["whisper-rs/cuda"]
+cuda = ["whisper-rs/cuda", "dep:libloading"]

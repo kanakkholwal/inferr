@@ -47,7 +47,7 @@ when a GPU backend needs VRAM. On Windows they run in a job object, so they exit
 
 | Backend | Does | Runs on | Speed (Ryzen 7 7435HS) |
 |---|---|---|---|
-| `inferr-whisper` | speech-to-text (whisper.cpp; encoder window sized to the clip) | CPU | 9 s clip in 3.7 s (Whisper small) |
+| `inferr-whisper` | speech-to-text (whisper.cpp; encoder window sized to the clip) | GPU, or CPU when VRAM is short | small q8_0: 9 s clip in 0.33 s on GPU (31x real time, 324 MiB VRAM), 3x real time on CPU |
 | `inferr-kokoro` | text-to-speech (Kokoro-82M, ONNX Runtime, GPL-free G2P); streams per sentence | CPU | ~4x real time, first audio ~0.6 s |
 | `inferr-llamacpp` | chat, and images with an `mmproj` (tested: LFM3-VL-2B), for any model llama.cpp runs | any llama.cpp build | llama.cpp's |
 
@@ -56,10 +56,11 @@ Each model is a YAML file in the models folder (default `%LOCALAPPDATA%\inferr\m
 ```yaml
 name: whisper-1
 backend: whisper              # inferr-whisper beside serve, or a path to any LocalAI backend
+cuda: true                    # use inferr-whisper-cuda when built; it falls back to CPU if VRAM is short
 parameters:
-  model: whisper/ggml-small.bin
+  model: whisper/ggml-small-q8_0.bin
 known_usecases: [transcript]  # chat | transcript | tts
-vram_mb: 0                    # VRAM held while loaded (0 = CPU)
+vram_mb: 610                  # VRAM to free (evicting idle GPU backends) before loading; 0 = none
 ```
 
 A chat model served by llama.cpp (any architecture it supports, on any GPU it supports):
@@ -82,9 +83,13 @@ The Whisper backend also needs CMake and [uv](https://docs.astral.sh/uv/): the s
 libclang into a local env and, on MSVC, sets the CMake flags whisper.cpp needs to build optimized.
 
 ```sh
-tools/setup-build.sh     # once; writes the machine-local .cargo/config.toml
+tools/setup-build.sh          # once; writes the machine-local .cargo/config.toml
 cargo build --release
+tools/build-whisper-cuda.sh   # optional GPU Whisper, kernels for this GPU only (~10 min once, ~1 min after)
 ```
+
+Whisper models on the test set (10 clips, 89 s, clean + 10 dB noise), GPU: small q8_0 matches small f16
+(WER 3.8% clean, 0.9% noisy) at 60% of the VRAM; base q8_0 is 1.7x faster but 5.5% WER on noisy audio.
 
 ## Usage
 

@@ -127,8 +127,11 @@ impl Manager {
                 .filter(|(_, s)| s.vram_mb > 0)
                 .min_by_key(|(_, s)| s.last_used)
                 .map(|(k, _)| k.clone());
+            // Decision (architecture): start anyway. Backends choose their device from free VRAM
+            // (whisper falls back to CPU); refusing turned a slower request into a failed one.
             let Some(v) = victim else {
-                bail!("needs {need} MiB VRAM, {free} MiB free and nothing left to evict");
+                eprintln!("needs {need} MiB VRAM, {free} MiB free, nothing left to evict");
+                return Ok(());
             };
             eprintln!("evicting backend {v} to free VRAM");
             let s = slots.remove(&v).unwrap();

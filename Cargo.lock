@@ -755,10 +755,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "inferr-proto",
+ "libloading 0.9.1",
  "symphonia",
  "tokio",
  "tonic",
  "whisper-rs",
+ "whisper-rs-sys",
 ]
 
 [[package]]

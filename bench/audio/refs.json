@@ -1,0 +1,12 @@
+{
+ "jfk": "And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+ "report": "The quarterly report shows revenue grew by twelve percent, reaching four point two million dollars.",
+ "meeting": "Please schedule the meeting with Doctor Patel for Thursday at three thirty in the afternoon.",
+ "tech": "Rust's borrow checker prevents data races at compile time, while CUDA kernels run thousands of threads in parallel.",
+ "short": "Turn off the kitchen lights.",
+ "story": "The old lighthouse stood on the northern cliff for nearly two hundred years. Every night the keeper climbed one hundred and twelve steps to light the lamp, and every morning he wrote the weather in a leather notebook. When the storm of nineteen fifty three arrived, the waves reached the windows, but the light never went out.",
+ "report_noisy": "The quarterly report shows revenue grew by twelve percent, reaching four point two million dollars.",
+ "tech_noisy": "Rust's borrow checker prevents data races at compile time, while CUDA kernels run thousands of threads in parallel.",
+ "story_noisy": "The old lighthouse stood on the northern cliff for nearly two hundred years. Every night the keeper climbed one hundred and twelve steps to light the lamp, and every morning he wrote the weather in a leather notebook. When the storm of nineteen fifty three arrived, the waves reached the windows, but the light never went out.",
+ "jfk_noisy": "And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country."
+}

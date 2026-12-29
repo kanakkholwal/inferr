@@ -26,6 +26,88 @@ fn audio_ctx(samples: usize) -> Option<i32> {
     (frames < 1500).then_some(frames as i32)
 }
 
+/// VRAM whisper.cpp needs beyond the weights file (context, compute buffers, KV): measured +72 MiB
+/// for small and base on the 3050 (small q8_0: 253 MiB file, 324 MiB used). Plus room left for the LLM.
+const GPU_EXTRA: usize = 96 << 20;
+const GPU_RESERVE: usize = 256 << 20;
+
+/// Whether the model fits on the GPU now. A CPU fallback beats paging VRAM out from under the
+/// native LLM on a 4 GB card (Windows pages silently, Linux fails the allocation).
+fn gpu_fits(model: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(model) else {
+        return false;
+    };
+    let need = meta.len() as usize + GPU_EXTRA + GPU_RESERVE;
+    let Some(free) = gpu_free() else {
+        return false;
+    };
+    eprintln!(
+        "whisper: {} MiB VRAM free, GPU needs {} MiB",
+        free >> 20,
+        need >> 20
+    );
+    free >= need
+}
+
+/// Free VRAM on GPU 0 across all processes (CUDA builds only). NVML first: on Windows the CUDA
+/// query in a fresh process ignored other processes (reported 1875 MiB free with ~290 MiB left).
+fn gpu_free() -> Option<usize> {
+    #[cfg(feature = "cuda")]
+    {
+        nvml_free().or_else(ggml_free)
+    }
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+#[cfg(feature = "cuda")]
+fn nvml_free() -> Option<usize> {
+    #[repr(C)]
+    struct Mem {
+        total: u64,
+        free: u64,
+        used: u64,
+    }
+    let name = if cfg!(windows) {
+        "nvml.dll"
+    } else {
+        "libnvidia-ml.so.1"
+    };
+    unsafe {
+        let lib = libloading::Library::new(name).ok()?;
+        let init: libloading::Symbol<unsafe extern "C" fn() -> i32> =
+            lib.get(b"nvmlInit_v2").ok()?;
+        let dev: libloading::Symbol<unsafe extern "C" fn(u32, *mut *mut std::ffi::c_void) -> i32> =
+            lib.get(b"nvmlDeviceGetHandleByIndex_v2").ok()?;
+        let info: libloading::Symbol<unsafe extern "C" fn(*mut std::ffi::c_void, *mut Mem) -> i32> =
+            lib.get(b"nvmlDeviceGetMemoryInfo").ok()?;
+        let mut h = std::ptr::null_mut();
+        let mut m = Mem {
+            total: 0,
+            free: 0,
+            used: 0,
+        };
+        (init() == 0 && dev(0, &mut h) == 0 && info(h, &mut m) == 0).then_some(m.free as usize)
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn ggml_free() -> Option<usize> {
+    unsafe {
+        use whisper_rs_sys as s;
+        for i in 0..s::ggml_backend_dev_count() {
+            let d = s::ggml_backend_dev_get(i);
+            if s::ggml_backend_dev_type(d) == s::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_GPU
+            {
+                let (mut free, mut total) = (0usize, 0usize);
+                s::ggml_backend_dev_memory(d, &mut free, &mut total);
+                return Some(free);
+            }
+        }
+    }
+    None
+}
+
 /// Defaults to half the logical CPUs (physical cores on SMT machines): ggml's spinning
 /// worker threads lose throughput when paired on SMT siblings.
 fn threads(n: u32) -> i32 {
@@ -48,11 +130,18 @@ impl Backend for Whisper {
     }
 
     async fn load_model(&self, req: Request<ModelOptions>) -> Result<Response<RpcResult>, Status> {
-        let path = util::model_file(req.get_ref());
+        let o = req.get_ref();
+        let path = util::model_file(o);
+        let gpu = o.cuda && gpu_fits(&path);
+        eprintln!(
+            "whisper: {} on {}",
+            path.display(),
+            if gpu { "GPU" } else { "CPU" }
+        );
         let mut params = WhisperContextParameters::default();
-        params.use_gpu(cfg!(feature = "cuda"));
+        params.use_gpu(gpu);
         // flash attention only pays on GPU: on CPU ggml's version was slower (9 s clip: 3.7 -> 4.5 s)
-        params.flash_attn(cfg!(feature = "cuda"));
+        params.flash_attn(gpu);
         let res =
             tokio::task::spawn_blocking(move || WhisperContext::new_with_params(&path, params))
                 .await
