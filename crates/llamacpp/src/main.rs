@@ -114,19 +114,19 @@ fn chat_body(p: &PredictOptions, stream: bool) -> Value {
     if messages.is_empty() {
         messages.push(json!({"role": "user", "content": p.prompt}));
     }
-    if !p.images.is_empty() {
-        if let Some(last) = messages.iter_mut().rev().find(|m| m["role"] == "user") {
-            let mut parts = vec![json!({"type": "text", "text": last["content"]})];
-            for img in &p.images {
-                let url = if img.starts_with("data:") {
-                    img.clone()
-                } else {
-                    format!("data:image/png;base64,{img}")
-                };
-                parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
-            }
-            last["content"] = Value::Array(parts);
+    if !p.images.is_empty()
+        && let Some(last) = messages.iter_mut().rev().find(|m| m["role"] == "user")
+    {
+        let mut parts = vec![json!({"type": "text", "text": last["content"]})];
+        for img in &p.images {
+            let url = if img.starts_with("data:") {
+                img.clone()
+            } else {
+                format!("data:image/png;base64,{img}")
+            };
+            parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
         }
+        last["content"] = Value::Array(parts);
     }
     let mut b = json!({"messages": messages, "stream": stream, "temperature": p.temperature, "top_p": p.top_p});
     if p.tokens > 0 {
