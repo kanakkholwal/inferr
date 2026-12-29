@@ -10,11 +10,11 @@ RTX 3050 Laptop (4 GB), Ryzen 7 7435HS, 16 GB RAM, Windows 11. Q4_K_M models, gr
 
 | Model | Decode (inferr / llama.cpp) | Prefill ~1000 tok / pp512 (inferr / llama.cpp) | Peak VRAM (inferr / llama.cpp) |
 |---|---|---|---|
-| LFM3 1.7B | **138 / 129** tok/s | 3882 / 4792 tok/s | **1349 / 1450** MiB |
-| Qwen3.5 4B | **57.9 / 50.1** tok/s | 1329 / 1862 tok/s | **3083 / 3286** MiB |
-| Gemma 4 E4B | **52.1 / 42.9** tok/s | 1167 / 2568 tok/s | **2951 / 3290** MiB |
+| LFM3 1.7B | **144 / 126** tok/s | 4294 / 4607 tok/s | **1349 / 1450** MiB |
+| Qwen3.5 4B | **54-57 / 49** tok/s | 1108-1480 / 1755 tok/s | **3083 / 3286** MiB |
+| Gemma 4 E4B | **50.9 / 45.5** tok/s | 1163-1430 / 2786 tok/s | **2951 / 3290** MiB |
 
-- `bench/compare.sh`, both engines back to back (2026-12-29). llama.cpp prefill alone varies ~30% run to run. Peak VRAM: nvidia-smi delta over a 1000-token prompt + 256 generated tokens.
+- `bench/compare.sh`, both engines back to back (2026-12-29). Prefill on the 4 GB card depends on free VRAM at that moment (it sets the chunk size), so ranges are shown; llama.cpp prefill also varies ~30% run to run. Peak VRAM: nvidia-smi delta over a 1000-token prompt + 256 generated tokens.
 - Speculative decoding (n-gram drafts, matches greedy except at rare numerical near-ties): LFM3 code edits 2.1x (~305 tok/s), Gemma 4 1.24-1.4x.
 - Prompt cache: a reused 1000-token prefix restores in 3-12 ms instead of a 0.3-4.7 s prefill.
 
