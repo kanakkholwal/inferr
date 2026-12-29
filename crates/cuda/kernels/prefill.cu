@@ -223,55 +223,94 @@ extern "C" __global__ void gdn_prep_n(const float* conv, const float* proj, int 
     }
 }
 
-// Recurrence over n tokens; each warp runs two columns (j, j + 64) as independent chains for ILP.
-// First applies any pending decode log, then commits directly (no log).
+// Recurrence over n tokens. A column's 128-dim state sits on 8 lanes (16 dims each, float4 m at dim
+// (r + 8m) * 4), so its dot products reduce in 3 shuffles; each lane runs 2 columns, a warp 8. Shuffle
+// throughput was the limit with columns across all 32 lanes (Qwen3.5: 41k shuffles per token).
+// Prefetches the next token's inputs. First applies any pending decode log, then commits.
 extern "C" __global__ void __launch_bounds__(128) gdn_rec_n(GdnPN p, const float* qk, const float* gb) {
-    constexpr int S = 128;
-    const int hv = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int ja = blockIdx.y * 4 + warp, jb = ja + 64;
+    constexpr int S = 128, CPL = 2, WPH = S / (4 * CPL);  // columns per lane, warps per head
+    const int lane = threadIdx.x & 31, r = lane & 7, grp = lane >> 3;
+    const int gw = blockIdx.x * 4 + (threadIdx.x >> 5), hv = gw / WPH, jw = gw % WPH;
+    if (hv >= p.nv) return;
     const int kh = hv % p.nk;
     const int C = (2 * p.nk + p.nv) * S;
-    float* ca = p.state + ((size_t)hv * S + ja) * S + lane * 4;
-    float* cb = p.state + ((size_t)hv * S + jb) * S + lane * 4;
-    const float4 va = *(float4*)ca, vb = *(float4*)cb;
-    float a4[4] = {va.x, va.y, va.z, va.w}, b4[4] = {vb.x, vb.y, vb.z, vb.w};
+    int col[CPL];
+#pragma unroll
+    for (int c = 0; c < CPL; c++) col[c] = jw + WPH * (grp * CPL + c);
+    // this lane's 16 dims of a 128-vector, as 4 float4
+    auto ld16 = [&](const float* base, float* dst) {
+#pragma unroll
+        for (int m = 0; m < 4; m++) {
+            const float4 v = *(const float4*)(base + (r + 8 * m) * 4);
+            dst[4 * m] = v.x; dst[4 * m + 1] = v.y; dst[4 * m + 2] = v.z; dst[4 * m + 3] = v.w;
+        }
+    };
+    auto sum8 = [](float x) {
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
+        return x;
+    };
+    float st[CPL][16];
+#pragma unroll
+    for (int c = 0; c < CPL; c++) ld16(p.state + ((size_t)hv * S + col[c]) * S, st[c]);
     const int ph = *p.phase, n_old = *p.commit;
     const size_t lk = (size_t)p.ntmax * p.nk * S, ld = (size_t)p.ntmax * p.nv * S, lg = (size_t)p.ntmax * p.nv;
     for (int t = 0; t < n_old; t++) {
-        const float4 k4 = *(const float4*)(p.log_k + (ph ^ 1) * lk + ((size_t)t * p.nk + kh) * S + lane * 4);
+        float k[16];
+        ld16(p.log_k + (ph ^ 1) * lk + ((size_t)t * p.nk + kh) * S, k);
         const float g = p.log_g[(ph ^ 1) * lg + (size_t)t * p.nv + hv];
-        const float da = p.log_d[(ph ^ 1) * ld + ((size_t)t * p.nv + hv) * S + ja];
-        const float db = p.log_d[(ph ^ 1) * ld + ((size_t)t * p.nv + hv) * S + jb];
-        const float k[4] = {k4.x, k4.y, k4.z, k4.w};
+        const float* dr = p.log_d + (ph ^ 1) * ld + ((size_t)t * p.nv + hv) * S;
 #pragma unroll
-        for (int i = 0; i < 4; i++) { a4[i] = a4[i] * g + k[i] * da; b4[i] = b4[i] * g + k[i] * db; }
-    }
-    for (int t = 0; t < p.n; t++) {
-        const float* qkt = qk + (size_t)t * 2 * p.nk * S;
-        const float4 q4 = *(const float4*)(qkt + kh * S + lane * 4), k4 = *(const float4*)(qkt + (p.nk + kh) * S + lane * 4);
-        const float2 g2 = *(const float2*)(gb + ((size_t)t * p.nv + hv) * 2);
-        const float* vr = p.conv + (size_t)t * C + 2 * p.nk * S + hv * S;
-        const float vja = vr[ja], vjb = vr[jb];
-        const float q[4] = {q4.x, q4.y, q4.z, q4.w}, k[4] = {k4.x, k4.y, k4.z, k4.w};
-        float da = 0.f, db = 0.f;
+        for (int c = 0; c < CPL; c++) {
+            const float d = dr[col[c]];
 #pragma unroll
-        for (int i = 0; i < 4; i++) { a4[i] *= g2.x; b4[i] *= g2.x; da += a4[i] * k[i]; db += b4[i] * k[i]; }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) { da += __shfl_xor_sync(0xffffffffu, da, o); db += __shfl_xor_sync(0xffffffffu, db, o); }
-        const float dla = (vja - da) * g2.y, dlb = (vjb - db) * g2.y;
-        float oa = 0.f, ob = 0.f;
-#pragma unroll
-        for (int i = 0; i < 4; i++) { a4[i] += k[i] * dla; b4[i] += k[i] * dlb; oa += a4[i] * q[i]; ob += b4[i] * q[i]; }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) { oa += __shfl_xor_sync(0xffffffffu, oa, o); ob += __shfl_xor_sync(0xffffffffu, ob, o); }
-        if (lane == 0) {
-            float* out = p.out + (size_t)t * p.nv * S + hv * S;
-            out[ja] = oa;
-            out[jb] = ob;
+            for (int i = 0; i < 16; i++) st[c][i] = st[c][i] * g + k[i] * d;
         }
     }
-    *(float4*)ca = make_float4(a4[0], a4[1], a4[2], a4[3]);
-    *(float4*)cb = make_float4(b4[0], b4[1], b4[2], b4[3]);
+    auto load = [&](int t, float* q, float* k, float2& g2, float* v) {
+        const float* qkt = qk + (size_t)t * 2 * p.nk * S;
+        ld16(qkt + kh * S, q);
+        ld16(qkt + (p.nk + kh) * S, k);
+        g2 = *(const float2*)(gb + ((size_t)t * p.nv + hv) * 2);
+        const float* vr = p.conv + (size_t)t * C + 2 * p.nk * S + hv * S;
+#pragma unroll
+        for (int c = 0; c < CPL; c++) v[c] = vr[col[c]];
+    };
+    float q[16], k[16], nq[16], nk[16], v[CPL], vn[CPL];
+    float2 g2, ng2;
+    if (p.n > 0) load(0, q, k, g2, v);
+    for (int t = 0; t < p.n; t++) {
+        if (t + 1 < p.n) load(t + 1, nq, nk, ng2, vn);
+        float o[CPL];
+#pragma unroll
+        for (int c = 0; c < CPL; c++) {
+            float d = 0.f;
+#pragma unroll
+            for (int i = 0; i < 16; i++) { st[c][i] *= g2.x; d += st[c][i] * k[i]; }
+            const float dl = (v[c] - sum8(d)) * g2.y;
+            float oc = 0.f;
+#pragma unroll
+            for (int i = 0; i < 16; i++) { st[c][i] += k[i] * dl; oc += st[c][i] * q[i]; }
+            o[c] = sum8(oc);
+        }
+        if (r == 0) {
+            float* out = p.out + (size_t)t * p.nv * S + hv * S;
+#pragma unroll
+            for (int c = 0; c < CPL; c++) out[col[c]] = o[c];
+        }
+#pragma unroll
+        for (int i = 0; i < 16; i++) { q[i] = nq[i]; k[i] = nk[i]; }
+        g2 = ng2;
+#pragma unroll
+        for (int c = 0; c < CPL; c++) v[c] = vn[c];
+    }
+#pragma unroll
+    for (int c = 0; c < CPL; c++) {
+        float* dst = p.state + ((size_t)hv * S + col[c]) * S;
+#pragma unroll
+        for (int m = 0; m < 4; m++)
+            *(float4*)(dst + (r + 8 * m) * 4) = make_float4(st[c][4 * m], st[c][4 * m + 1], st[c][4 * m + 2], st[c][4 * m + 3]);
+    }
 }
 
 extern "C" __global__ void gdn_norm_n(const float* o, const float* proj, int stride, int z_off, const float* w, float* y, int nv, float eps) {

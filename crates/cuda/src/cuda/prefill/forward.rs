@@ -253,7 +253,9 @@ impl CudaModel {
         let (dtp, sap) = (self.p(dt), self.p(ssm_a));
         let cfg = lc((n as u32, ((2 * c.gdn_kheads) as u32).div_ceil(4), 1), 128);
         launch!(self, &p.k.f["gdn_prep_n"], cfg, "gdn_prep"; &gc, &proj, &st_i, &a_off, &b_off, &dtp, &sap, &qk, &gbp, &nk_i, &nv_i, &eps, &ni)?;
-        let cfg = lc((nv as u32, (c.gdn_state / 8) as u32, 1), 128);
+        // 8 state columns per warp (gdn_rec_n), 4 warps per block
+        let warps = nv * c.gdn_state / 8;
+        let cfg = lc(((warps as u32).div_ceil(4), 1, 1), 128);
         launch!(self, &p.k.f["gdn_rec_n"], cfg, "gdn_rec"; &gp, &qk, &gbp)?;
         let (go, nw, y, z_off, nv_i) = (
             self.p(&p.gout),
