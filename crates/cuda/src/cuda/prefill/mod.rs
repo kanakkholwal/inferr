@@ -192,11 +192,11 @@ impl CudaModel {
         }
         let fresh = self.pf.borrow().is_none();
         let free0 = self.ctx.mem_get_info().map(|m| m.0).unwrap_or(0);
-        let plan = self.np.get().min(self.swa_room());
-        let p = self.prefill_ctx(plan.min(toks.len()))?;
+        let size = chunk_size(toks.len(), self.np.get().min(self.swa_room()));
+        let p = self.prefill_ctx(size)?;
         let mut i = 0;
         while i < toks.len() {
-            let n = plan.min(toks.len() - i);
+            let n = size.min(toks.len() - i);
             self.set_pos(pos0 + i)?;
             let v: Vec<i32> = toks[i..i + n].iter().map(|&t| t as i32).collect();
             unsafe {
@@ -301,4 +301,28 @@ fn mma_attn(hd: usize) -> (u32, u32) {
     let kc = if hd > 256 { 16 } else { 32 };
     let smem = (64 * (hd + 8) + kc * (hd + 8) + kc * (od + 8)) * 2;
     ((hd / od) as u32, smem as u32)
+}
+
+/// Equal chunks, as few as the planned size allows, rounded up to the 64-row attention tile. A big
+/// chunk plus a small tail was slower than an even split (Qwen3.5, 932 tokens: 896+36 1450 tok/s,
+/// 512+420 1520) even though both dequantize every weight twice.
+fn chunk_size(tokens: usize, plan: usize) -> usize {
+    let chunks = tokens.div_ceil(plan.max(1));
+    tokens
+        .div_ceil(chunks.max(1))
+        .next_multiple_of(64)
+        .min(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn chunks_split_evenly() {
+        use super::chunk_size;
+        assert_eq!(chunk_size(932, 896), 512);
+        assert_eq!(chunk_size(932, 960), 960);
+        assert_eq!(chunk_size(100, 2048), 128);
+        assert_eq!(chunk_size(2100, 1024), 704);
+        assert_eq!(chunk_size(1000, 100), 100); // a plan below the tile is never exceeded
+    }
 }

@@ -297,14 +297,16 @@ impl CudaModel {
     }
 }
 
-/// Prefill chunk for `free` bytes after the scratch: the largest power of two whose buffers fit
-/// beside the cuBLAS reserve, capped at NP_MAX; 32 when not even 64 tokens fit.
+/// Prefill chunk for `free` bytes after the scratch: the largest multiple of 64 (the attention tile)
+/// whose buffers fit beside the cuBLAS reserve, capped at NP_MAX; 32 when not even 64 tokens fit.
+/// Each chunk dequantizes every weight once, so rounding to a power of two cost up to 2x the chunks
+/// (Qwen3.5 fit 957 tokens but got 512).
 fn chunk_tokens(free: usize, per_tok: usize) -> usize {
     let fit = free.saturating_sub(GEMM_RESERVE) / per_tok.max(1);
     if fit < 64 {
         return 32;
     }
-    (1usize << (usize::BITS - 1 - fit.leading_zeros())).min(NP_MAX)
+    (fit / 64 * 64).min(NP_MAX)
 }
 
 #[cfg(test)]
@@ -312,12 +314,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chunk_is_pow2_and_fits() {
+    fn chunk_is_tile_multiple_and_fits() {
         let per_tok = 242 << 10;
         for free_mib in [40usize, 120, 200, 300, 400, 2000] {
             let free = free_mib << 20;
             let np = chunk_tokens(free, per_tok);
-            assert!(np.is_power_of_two(), "{np}");
+            assert!(np == 32 || np % 64 == 0, "{np}");
             if np >= 64 {
                 assert!(
                     np * per_tok + GEMM_RESERVE <= free,
@@ -326,6 +328,7 @@ mod tests {
             }
         }
         assert_eq!(chunk_tokens(40 << 20, per_tok), 32);
+        assert_eq!(chunk_tokens(GEMM_RESERVE + 957 * per_tok, per_tok), 896);
         assert_eq!(chunk_tokens(4 << 30, 100), NP_MAX);
     }
 }
