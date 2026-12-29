@@ -150,7 +150,10 @@ impl Engine {
             ..Default::default()
         };
         let short: Vec<u32> = (0..8).map(|i| 100 + i).collect();
-        let long: Vec<u32> = (0..48).map(|i| 200 + i).collect();
+        // past the GEMM threshold after the last NT_MAX tokens split off, or the first long prompt
+        // pays cuBLAS init and the prefill module load (~300 ms on Gemma 4)
+        let n = crate::cuda::GEMM_MIN_TOKENS + NT_MAX + 16;
+        let long: Vec<u32> = (0..n as u32).map(|i| 200 + i).collect();
         self.generate(&short, &p, |_| true)?;
         self.generate(&long, &p, |_| true)?;
         self.ctx.clear();
