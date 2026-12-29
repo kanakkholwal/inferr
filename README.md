@@ -45,6 +45,7 @@ when a GPU backend needs VRAM. On Windows they run in a job object, so they exit
 |---|---|---|---|
 | `inferr-whisper` | speech-to-text (whisper.cpp) | CPU | 8 s clip in 4.3 s (Whisper small) |
 | `inferr-kokoro` | text-to-speech (Kokoro-82M, ONNX Runtime, GPL-free G2P) | CPU | ~2x real time |
+| `inferr-llamacpp` | chat (and images with an `mmproj`) for any model llama.cpp runs, via `llama-server` | any llama.cpp build | llama.cpp's |
 
 Each model is a YAML file in the models folder (default `%LOCALAPPDATA%\inferr\models`):
 
@@ -57,9 +58,18 @@ known_usecases: [transcript]  # chat | transcript | tts
 vram_mb: 0                    # VRAM held while loaded (0 = CPU)
 ```
 
-A YAML with `known_usecases: [chat]` serves `/v1/chat/completions` through the backend's
-`PredictStream` (e.g. LocalAI's llama.cpp backend on machines without NVIDIA), alongside the
-native engine.
+A chat model served by llama.cpp (any architecture it supports, on any GPU it supports):
+
+```yaml
+name: some-model
+backend: llamacpp
+parameters:
+  model: /path/to/model.gguf
+mmproj: mmproj-model-f16.gguf   # optional: image input; requests with images route here
+context_size: 8192
+gpu_layers: 99
+options: ["server:/path/to/llama-server"]   # or INFERR_LLAMA_SERVER, or beside the backend exe
+```
 
 ## Build
 
@@ -116,6 +126,7 @@ CLI flags: `--chat` (chat format), `--bos` (BOS on raw prompts), `--sizes` (spec
 cargo test --release --workspace   # unit tests + tokenizer parity with llama.cpp (needs the models)
 tools/regress.sh                   # GPU: CPU-reference checks (short + 465-token), GEMM vs graph
                                    # prefill at 1000 tokens, spec == greedy, prompt cache exact
+tools/server_smoke.sh              # every HTTP route, each backend chat model, process cleanup
 ```
 
 ## Layout

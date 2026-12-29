@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Starts serve on a spare port and checks every route: native chat (plain + stream), each backend
+# chat model in the models folder, speech round trip, image routing, and that no backend process
+# outlives the server. usage: tools/server_smoke.sh [chat-model.gguf]
+set -u
+cd "$(dirname "$0")/.."
+D="${MODELS:-$APPDATA/com.nexonauts.airlock/models/llm}"
+M="${1:-$D/LFM3-1.7B-Q4_K_M.gguf}"
+PORT=8093; U=http://127.0.0.1:$PORT/v1; fails=0
+ok() { printf "%-34s %s\n" "$1" "$2"; [ "$2" = PASS ] || fails=$((fails + 1)); }
+./target/release/serve.exe -m "$M" --port $PORT > /tmp/inferr_smoke.log 2>&1 &
+for i in $(seq 1 120); do grep -q "serving on" /tmp/inferr_smoke.log && break; sleep 1; done
+models=$(curl -s $U/models)
+native=$(echo "$models" | python -c "import json,sys; print(next(m['id'] for m in json.load(sys.stdin)['data'] if m['backend']=='native-cuda'))")
+body='{"model":"MODEL","messages":[{"role":"user","content":"Say hello in three words."}],"max_tokens":24,"temperature":0}'
+for id in $native $(echo "$models" | python -c "import json,sys; print(' '.join(m['id'] for m in json.load(sys.stdin)['data'] if m['backend']=='llamacpp'))"); do
+  t=$(curl -s $U/chat/completions -H "Content-Type: application/json" -d "${body/MODEL/$id}" | python -c "import json,sys; print(json.load(sys.stdin)['choices'][0]['message']['content'].strip())" 2>/dev/null)
+  [ -n "$t" ] && ok "chat $id" PASS || ok "chat $id" FAIL
+done
+n=$(curl -sN $U/chat/completions -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"Count to five."}],"max_tokens":20,"stream":true}' | grep -c "^data:")
+[ "$n" -gt 3 ] && ok "chat stream ($n events)" PASS || ok "chat stream" FAIL
+if echo "$models" | grep -q '"backend":"kokoro"' && echo "$models" | grep -q '"backend":"whisper"'; then
+  curl -s -o /tmp/inferr_smoke.wav $U/audio/speech -H "Content-Type: application/json" -d '{"input":"The quick brown fox.","voice":"af_heart"}'
+  t=$(curl -s $U/audio/transcriptions -F file=@/tmp/inferr_smoke.wav -F response_format=text)
+  echo "$t" | grep -qi "quick brown fox" && ok "speech -> transcription" PASS || ok "speech -> transcription" "FAIL ($t)"
+fi
+code=$(curl -s -o /dev/null -w "%{http_code}" $U/chat/completions -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":[{"type":"text","text":"?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}')
+if echo "$models" | grep -q vision; then :; else [ "$code" = 400 ] && ok "image without vision model -> 400" PASS || ok "image routing" "FAIL ($code)"; fi
+taskkill //F //IM serve.exe > /dev/null 2>&1; sleep 1
+left=$(tasklist | grep -ciE "inferr-|llama-server")
+[ "$left" = 0 ] && ok "backends exit with server" PASS || ok "backends exit with server" "FAIL ($left left)"
+echo "failures: $fails"; [ "$fails" -eq 0 ]

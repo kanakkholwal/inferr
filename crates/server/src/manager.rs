@@ -90,6 +90,9 @@ impl Manager {
             options: cfg.options.clone(),
             cuda: cfg.cuda,
             threads: cfg.threads,
+            mm_proj: cfg.mmproj.clone(),
+            context_size: cfg.context_size,
+            ngpu_layers: cfg.gpu_layers,
             ..Default::default()
         })
         .await?;

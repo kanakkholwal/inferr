@@ -38,6 +38,16 @@ fn content_text(c: &Value) -> String {
     }
 }
 
+/// Image URLs (data URIs or links) of every `image_url` content part, in order.
+fn images(msgs: &[Value]) -> Vec<String> {
+    msgs.iter()
+        .filter_map(|m| m["content"].as_array())
+        .flatten()
+        .filter_map(|p| p["image_url"]["url"].as_str().or(p["image_url"].as_str()))
+        .map(str::to_string)
+        .collect()
+}
+
 fn params(req: &Value) -> ChatParams {
     ChatParams {
         max_tokens: req["max_tokens"]
@@ -53,14 +63,28 @@ fn params(req: &Value) -> ChatParams {
     }
 }
 
-/// `model` if it names a chat backend, else the first one (native first when loaded).
-fn pick<'a>(app: &'a Shared, model: Option<&str>) -> Option<&'a dyn ChatBackend> {
-    let by_id = model.and_then(|m| app.chats.iter().find(|c| c.id() == m));
-    by_id.or_else(|| app.chats.first()).map(|c| c.as_ref())
+/// `model` if it names a chat backend, else the first one (native first when loaded). Requests
+/// with images only go to backends with vision.
+fn pick<'a>(app: &'a Shared, model: Option<&str>, vision: bool) -> Option<&'a dyn ChatBackend> {
+    let ok = |c: &&std::sync::Arc<dyn ChatBackend>| !vision || c.vision();
+    let by_id = model.and_then(|m| app.chats.iter().filter(ok).find(|c| c.id() == m));
+    by_id
+        .or_else(|| app.chats.iter().find(ok))
+        .map(|c| c.as_ref())
 }
 
 pub async fn chat(State(app): State<Shared>, Json(req): Json<Value>) -> Response {
-    let Some(backend) = pick(&app, req["model"].as_str()) else {
+    let imgs = req["messages"]
+        .as_array()
+        .map(|a| images(a))
+        .unwrap_or_default();
+    let Some(backend) = pick(&app, req["model"].as_str(), !imgs.is_empty()) else {
+        if !imgs.is_empty() {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "no loaded model accepts images (add a model with mmproj)",
+            );
+        }
         return err(
             StatusCode::NOT_FOUND,
             "no chat model (start with -m model.gguf or add a chat model YAML)",
@@ -80,6 +104,7 @@ pub async fn chat(State(app): State<Shared>, Json(req): Json<Value>) -> Response
         .collect();
     let rx = match backend.start(ChatRequest {
         messages,
+        images: imgs,
         params: params(&req),
     }) {
         Ok(rx) => rx,

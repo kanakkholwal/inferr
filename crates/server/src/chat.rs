@@ -28,6 +28,8 @@ pub struct ChatParams {
 pub struct ChatRequest {
     /// (role, text) pairs in order.
     pub messages: Vec<(String, String)>,
+    /// images of the conversation (data URIs), attached to the last user turn
+    pub images: Vec<String>,
     pub params: ChatParams,
 }
 
@@ -36,6 +38,10 @@ pub struct ChatRequest {
 pub trait ChatBackend: Send + Sync {
     fn id(&self) -> &str;
     fn kind(&self) -> &str;
+    /// Accepts image input.
+    fn vision(&self) -> bool {
+        false
+    }
     fn start(&self, req: ChatRequest) -> Result<UnboundedReceiver<Event>>;
 }
 
@@ -59,6 +65,10 @@ impl ChatBackend for RemoteChat {
 
     fn kind(&self) -> &str {
         &self.cfg.backend
+    }
+
+    fn vision(&self) -> bool {
+        self.cfg.serves("vision")
     }
 
     fn start(&self, req: ChatRequest) -> Result<UnboundedReceiver<Event>> {
@@ -91,6 +101,8 @@ async fn remote_stream(
                 ..Default::default()
             })
             .collect(),
+        images: req.images.clone(),
+        metadata: [("enable_thinking".to_string(), p.thinking.to_string())].into(),
         use_tokenizer_template: true,
         tokens: p.max_tokens as i32,
         temperature: p.temperature,
@@ -101,15 +113,30 @@ async fn remote_stream(
     };
     let mut stream = backend.predict_stream(opts).await?;
     let (mut prompt_tokens, mut gen_tokens) = (0, 0);
+    let mut in_think = false;
     while let Some(reply) = stream.message().await? {
         let text = if reply.chat_deltas.is_empty() {
             String::from_utf8_lossy(&reply.message).into_owned()
         } else {
-            reply
-                .chat_deltas
-                .iter()
-                .map(|d| d.content.as_str())
-                .collect()
+            // reasoning arrives in its own field; keep it inline in <think> tags like the native path
+            let mut t = String::new();
+            for d in &reply.chat_deltas {
+                if !d.reasoning_content.is_empty() {
+                    if !in_think {
+                        t.push_str("<think>");
+                        in_think = true;
+                    }
+                    t.push_str(&d.reasoning_content);
+                }
+                if !d.content.is_empty() {
+                    if in_think {
+                        t.push_str("</think>");
+                        in_think = false;
+                    }
+                    t.push_str(&d.content);
+                }
+            }
+            t
         };
         prompt_tokens = prompt_tokens.max(reply.prompt_tokens);
         gen_tokens = gen_tokens.max(reply.tokens);

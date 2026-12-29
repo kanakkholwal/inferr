@@ -23,6 +23,13 @@ pub struct ModelCfg {
     pub cuda: bool,
     #[serde(default)]
     pub threads: i32,
+    /// multimodal projector (llama.cpp backends); relative to the model file's folder
+    #[serde(default)]
+    pub mmproj: String,
+    #[serde(default)]
+    pub context_size: i32,
+    #[serde(default)]
+    pub gpu_layers: i32,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -33,12 +40,16 @@ pub struct Params {
 
 impl ModelCfg {
     pub fn serves(&self, usecase: &str) -> bool {
+        if usecase == "vision" && !self.mmproj.is_empty() {
+            return true;
+        }
         self.known_usecases
             .iter()
             .any(|u| u.eq_ignore_ascii_case(usecase))
             || match usecase {
                 "transcript" => self.backend == "whisper",
                 "tts" => self.backend == "kokoro",
+                "chat" => self.backend == "llamacpp",
                 _ => false,
             }
     }
