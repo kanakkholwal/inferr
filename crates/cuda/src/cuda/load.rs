@@ -290,6 +290,7 @@ impl CudaModel {
             desc_host: RefCell::new(vec![]),
             dry: Cell::new(false),
             gemm: Cell::new(!crate::settings::get().no_gemm),
+            np: Cell::new(0),
             pf: RefCell::new(None),
             pfk: RefCell::new(None),
             cfg,
@@ -297,6 +298,7 @@ impl CudaModel {
             stream,
         };
         m.stream.synchronize()?;
+        m.plan_prefill()?;
         m.kernels(1)?;
         Ok(m)
     }

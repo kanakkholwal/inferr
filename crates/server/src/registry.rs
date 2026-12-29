@@ -81,3 +81,30 @@ pub fn load_dir(dir: &Path) -> Result<Vec<ModelCfg>> {
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const YAML: &str = "name: whisper-1\nbackend: whisper\nparameters:\n  model: whisper/ggml-small.bin\nknown_usecases: [transcript]\n";
+
+    #[test]
+    fn parses_localai_style_config() {
+        let c: ModelCfg = serde_yaml_ng::from_str(YAML).unwrap();
+        assert_eq!((c.name.as_str(), c.vram_mb), ("whisper-1", 0));
+        assert!(c.serves("transcript") && !c.serves("chat"));
+        assert_eq!(
+            c.model_file(Path::new("/m")),
+            Path::new("/m").join("whisper/ggml-small.bin")
+        );
+        assert!(c.executable().to_string_lossy().contains("inferr-whisper"));
+    }
+
+    #[test]
+    fn backend_name_implies_usecase_and_paths_pass_through() {
+        let c: ModelCfg = serde_yaml_ng::from_str("name: t\nbackend: kokoro\n").unwrap();
+        assert!(c.serves("tts"));
+        let p: ModelCfg = serde_yaml_ng::from_str("name: x\nbackend: C:/b/run.exe\n").unwrap();
+        assert_eq!(p.executable(), PathBuf::from("C:/b/run.exe"));
+    }
+}

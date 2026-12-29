@@ -117,7 +117,7 @@ impl CudaModel {
         Ok(())
     }
 
-    /// Grows sliding-window KV rings to hold `window + chunk` positions. A GEMM prefill chunk writes
+    /// Grows sliding-window KV rings to hold `window + chunk` positions (called once at load). A GEMM prefill chunk writes
     /// all its keys before attention runs, so a smaller ring (window + 64) overwrote keys the
     /// chunk's earlier tokens still needed (wrong logits past ~300 tokens on LFM3). Live
     /// positions [pos - window, pos) are remapped, since the slot is position mod capacity.
@@ -136,17 +136,13 @@ impl CudaModel {
                     continue;
                 }
                 let (old_cap, kvd) = (kv.cap as usize, kv.kvd);
-                let mut nk = vec![0u16; want * kvd];
-                let mut nv = vec![0u16; want * kvd];
+                let live = crate::ring::live(pos, self.cfg.n_swa);
                 let (ok, ov) = (
                     self.stream.clone_dtoh(&kv.kc)?,
                     self.stream.clone_dtoh(&kv.vc)?,
                 );
-                for q in pos.saturating_sub(self.cfg.n_swa)..pos {
-                    let (src, dst) = ((q % old_cap) * kvd, (q % want) * kvd);
-                    nk[dst..dst + kvd].copy_from_slice(&ok[src..src + kvd]);
-                    nv[dst..dst + kvd].copy_from_slice(&ov[src..src + kvd]);
-                }
+                let nk = crate::ring::remap(&ok, old_cap, want, kvd, live.clone());
+                let nv = crate::ring::remap(&ov, old_cap, want, kvd, live);
                 *kv = Kv {
                     kc: self.stream.clone_htod(&nk)?,
                     vc: self.stream.clone_htod(&nv)?,
@@ -169,30 +165,50 @@ impl CudaModel {
     pub fn snapshot(&self, tokens: &[u32]) -> Result<Snapshot> {
         let len = tokens.len();
         let mut bufs: Vec<Vec<u8>> = vec![];
-        let mut grab = |ptr: u64, bytes: usize| -> Result<()> {
+        let grab = |ptr: u64, bytes: usize| -> Result<Vec<u8>> {
             let mut v = vec![0u8; bytes];
             unsafe {
                 cudarc::driver::result::memcpy_dtoh_async(&mut v, ptr, self.stream.cu_stream())?
             };
-            bufs.push(v);
-            Ok(())
+            Ok(v)
         };
         for l in &self.layers {
             match &l.mixer {
                 Mixer::Attn {
-                    kv: Some(kv), swa, ..
+                    kv: Some(kv),
+                    swa: true,
+                    ..
                 } => {
+                    // only the live window, as a ring of exactly n_swa slots; restore remaps it to
+                    // whatever capacity the ring has then
                     let kv = kv.borrow();
-                    let slots = if *swa { kv.cap as usize } else { len };
-                    let bytes = slots * kv.kvd * 2;
-                    grab(self.p(&kv.kc), bytes)?;
-                    grab(self.p(&kv.vc), bytes)?;
+                    let row = kv.kvd * 2;
+                    for src in [&kv.kc, &kv.vc] {
+                        let mut ring = vec![0u8; kv.cap as usize * row];
+                        unsafe {
+                            cudarc::driver::result::memcpy_dtoh_async(
+                                &mut ring,
+                                self.p(src),
+                                self.stream.cu_stream(),
+                            )?
+                        };
+                        self.stream.synchronize()?;
+                        let n_swa = self.cfg.n_swa;
+                        let live = crate::ring::live(len, n_swa);
+                        bufs.push(crate::ring::remap(&ring, kv.cap as usize, n_swa, row, live));
+                    }
+                }
+                Mixer::Attn { kv: Some(kv), .. } => {
+                    let kv = kv.borrow();
+                    let bytes = len * kv.kvd * 2;
+                    bufs.push(grab(self.p(&kv.kc), bytes)?);
+                    bufs.push(grab(self.p(&kv.vc), bytes)?);
                 }
                 Mixer::Attn { kv: None, .. } => {}
-                Mixer::Conv { ring, .. } => grab(self.p(ring), ring.len() * 4)?,
+                Mixer::Conv { ring, .. } => bufs.push(grab(self.p(ring), ring.len() * 4)?),
                 Mixer::Gdn { ring, state, .. } => {
-                    grab(self.p(ring), ring.len() * 4)?;
-                    grab(self.p(state), state.len() * 4)?;
+                    bufs.push(grab(self.p(ring), ring.len() * 4)?);
+                    bufs.push(grab(self.p(state), state.len() * 4)?);
                 }
             }
         }
@@ -227,15 +243,11 @@ impl CudaModel {
                         let row = kv.kvd * 2;
                         let (old_cap, cap) = (v.len() / row, kv.cap as usize);
                         // the ring may have grown since the snapshot: remap slot = pos mod capacity
-                        let mut ring = vec![0u8; cap * row];
-                        if old_cap == cap {
-                            ring.copy_from_slice(v);
+                        let ring = if old_cap == cap {
+                            v.clone()
                         } else {
-                            for q in len.saturating_sub(n_swa)..len {
-                                let (a, b) = ((q % old_cap) * row, (q % cap) * row);
-                                ring[b..b + row].copy_from_slice(&v[a..a + row]);
-                            }
-                        }
+                            crate::ring::remap(v, old_cap, cap, row, crate::ring::live(len, n_swa))
+                        };
                         unsafe {
                             cudarc::driver::result::memcpy_htod_async(
                                 self.p(dst),

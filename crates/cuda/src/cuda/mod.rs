@@ -450,6 +450,8 @@ pub struct CudaModel {
     dry: Cell<bool>,
     /// GEMM prefill allowed (INFERR_NO_GEMM clears it; pathcheck toggles it).
     gemm: Cell<bool>,
+    /// prefill chunk tokens, fixed at load by plan_prefill
+    np: Cell<usize>,
     pf: RefCell<Option<prefill::Prefill>>,
     pfk: RefCell<Option<Rc<prefill::PrefillKern>>>,
 }
@@ -465,6 +467,24 @@ macro_rules! launch {
         }
         Ok::<(), anyhow::Error>(())
     }};
+}
+
+/// 1-D launch covering `n` threads in blocks of `block`.
+fn lc1(n: usize, block: u32) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: ((n as u32).div_ceil(block), 1, 1),
+        block_dim: (block, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+/// Launch with an explicit grid, 1-D blocks and no dynamic shared memory.
+fn lc(grid: (u32, u32, u32), block: u32) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: grid,
+        block_dim: (block, 1, 1),
+        shared_mem_bytes: 0,
+    }
 }
 
 fn ptr<T>(s: &CudaSlice<T>, st: &CudaStream) -> u64 {
@@ -509,3 +529,31 @@ mod load;
 mod prefill;
 mod state;
 mod step;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_slice_offsets_every_plane() {
+        let m = Mat {
+            q: 1000,
+            sc: 2000,
+            d: 3000,
+            dtype: DT_Q6K,
+            rows: 10,
+            k: 512,
+        };
+        let s = m.rows_slice(3, 4);
+        assert_eq!((s.rows, s.k), (4, 512));
+        // 2 superblocks per row: 192 q bytes, 16 scale bytes, one f16 d each
+        assert_eq!(
+            (s.q, s.sc, s.d),
+            (1000 + 3 * 2 * 192, 2000 + 3 * 2 * 16, 3000 + 3 * 2 * 2)
+        );
+        let q4 = Mat { dtype: DT_Q4K, ..m }.rows_slice(2, 1);
+        assert_eq!(q4.q, 1000 + 2 * 2 * 144);
+        let f16 = Mat { dtype: DT_F16, ..m }.rows_slice(5, 1);
+        assert_eq!(f16.q, 1000 + 5 * 512 * 2);
+    }
+}

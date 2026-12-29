@@ -1,0 +1,12 @@
+# Batch-1 decode speed + memory: evidence survey (2026-12-27)
+
+Target: RTX 3050 Laptop 4 GB (sm_86, ~192 GB/s, ~2 GB free), Ryzen 7 7435HS (Zen3+, AVX2), 16 GB DDR5.
+Tags: [V] read at source, [S] number from search snippet of the primary source, [U] unverified / secondary / self-reported.
+Applicability: H / M / L for our hardware + models.
+
+## 0. Facts that change the plan
+
+- Qwen3.5-4B Q4_K_M GGUF is 2.74 GB (IQ4_XS 2.48 GB, Q3_K_M 2.29 GB). It does NOT fit in ~2 GB free VRAM, so it is a CPU/GPU split model like Gemma4 E4B. [V] https://huggingface.co/api/models/unsloth/Qwen3.5-4B-GGUF/tree/main
+- Qwen3.5-4B config: 32 layers (24 linear_attention GDN + 8 full_attention, every 4th), 4 KV heads, head_dim 256, tied embeddings, vocab 248320, `mtp_num_hidden_layers: 1`. Ships an MTP head. [V] https://huggingface.co/Qwen/Qwen3.5-4B/raw/main/config.json
+- LFM3-1.7B: 24 layers = 13 gated short conv (kernel 7) + 5 SWA (window 256) + 6 global GQA; 128K vocab. Liquid ships official DFlash2 and DSpark drafters, incl. GGUF. [S] https://docs.liquid.ai/lfm/models/lfm3-1.7b , https://www.liquid.ai/blog/lfm3
+- Gemma4 E4B: 4.5B effective, 8B with PLE tables; 42 layers; SWA + KV sharing ac

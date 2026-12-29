@@ -94,11 +94,7 @@ impl CudaModel {
         let f16 = segs.iter().any(|s| s.m.dtype == DT_F16);
         if kn.nt >= mma_min() && kn.mmv.contains_key(&k) && !(f16 && kn.matvec.contains_key(&k)) {
             let (xq, xd, xs) = (self.p(&self.xq_g), self.p(&self.xd_g), self.p(&self.xs_g));
-            let cfg = LaunchConfig {
-                grid_dim: (kn.nt as u32, 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            };
+            let cfg = lc((kn.nt as u32, 1, 1), 256);
             launch!(self, &kn.prep[&k], cfg, "prep"; &pro, &xq, &xd, &xs)?;
             let (f, occ) = &kn.mmv[&k];
             let grid = (rows as u32 / 16).min(self.nsm * occ);
@@ -167,11 +163,7 @@ impl CudaModel {
         let mut cur = 0usize;
         {
             let (tok, x) = (self.ctl_p(CTL_TOK), self.p(&self.x[cur]));
-            let cfg = LaunchConfig {
-                grid_dim: (nt as u32, 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            };
+            let cfg = lc((nt as u32, 1, 1), 256);
             self.op(
                 &kn.embed,
                 cfg,
@@ -209,11 +201,7 @@ impl CudaModel {
                 npl: npl as i32,
                 eps_e: eps * e as f32,
             };
-            let cfg = LaunchConfig {
-                grid_dim: (c.n_layer as u32, nt as u32, 1),
-                block_dim: (npl as u32, 1, 1),
-                shared_mem_bytes: 0,
-            };
+            let cfg = lc((c.n_layer as u32, nt as u32, 1), npl as u32);
             launch!(self, fk, cfg, "ple_build"; &pp)?;
         }
         let proj = self.p(&self.proj);
@@ -287,11 +275,7 @@ impl CudaModel {
             self.p(&self.hist),
         );
         let (rows_i, chain, adv) = (rows as i32, kind.chain as i32, nt as i32);
-        let cfg = LaunchConfig {
-            grid_dim: (rows as u32, 1, 1),
-            block_dim: (1024, 1, 1),
-            shared_mem_bytes: 0,
-        };
+        let cfg = lc((rows as u32, 1, 1), 1024);
         let (cm, ph) = (self.ctl_p(CTL_COMMIT), self.p(&self.phase));
         let ap = ArgP {
             logits: lg,
@@ -421,11 +405,7 @@ impl CudaModel {
         )?;
         let (cw, rg, y) = (self.p(w), self.p(ring), self.p(&self.ybuf));
         let (ei, li, slots) = (e as i32, c.conv_l as i32, CONV_SLOTS);
-        let cfg = LaunchConfig {
-            grid_dim: ((e as u32).div_ceil(256), 1, 1),
-            block_dim: (256, 1, 1),
-            shared_mem_bytes: 0,
-        };
+        let cfg = lc1(e, 256);
         let cp = ConvP {
             bcx: proj,
             w: cw,
@@ -496,11 +476,7 @@ impl CudaModel {
         self.matvec(kn, pro, &segs, e, false, "gdn_proj")?;
         let (cw, rg, gc) = (self.p(conv_w), self.p(ring), self.p(&self.gconv));
         let (st_i, cd_i, l_i, slots) = (stride as i32, cd as i32, c.gdn_conv as i32, CONV_SLOTS);
-        let cfg = LaunchConfig {
-            grid_dim: ((cd as u32).div_ceil(256), 1, 1),
-            block_dim: (256, 1, 1),
-            shared_mem_bytes: 0,
-        };
+        let cfg = lc1(cd, 256);
         let gcp = GConvP {
             proj,
             stride: st_i,
@@ -533,11 +509,7 @@ impl CudaModel {
             eps,
             ntmax: NT_MAX as i32,
         };
-        let cfg = LaunchConfig {
-            grid_dim: (nv as u32, (c.gdn_state / 4) as u32, 1),
-            block_dim: (128, 1, 1),
-            shared_mem_bytes: 0,
-        };
+        let cfg = lc((nv as u32, (c.gdn_state / 4) as u32, 1), 128);
         self.op(&kn.gdn_rec, cfg, "gdn_rec", gp)?;
         let (go, nw, y, z_off, nv_i) = (
             self.p(&self.gout),
@@ -546,11 +518,7 @@ impl CudaModel {
             cd as i32,
             nv as i32,
         );
-        let cfg = LaunchConfig {
-            grid_dim: (nv as u32, nt as u32, 1),
-            block_dim: (128, 1, 1),
-            shared_mem_bytes: 0,
-        };
+        let cfg = lc((nv as u32, nt as u32, 1), 128);
         let gn = GNormP {
             o: go,
             proj,

@@ -10,6 +10,9 @@ cudarc.workspace = true
 anyhow.workspace = true
 half.workspace = true
 memmap2.workspace = true
+minijinja = "3"
+regex-lite = "0.1"
+minijinja-contrib = { version = "3", features = ["pycompat"] }
 
 [[bin]]
 name = "inferr"

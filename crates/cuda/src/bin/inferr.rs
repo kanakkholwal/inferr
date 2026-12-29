@@ -52,11 +52,8 @@ fn main() -> Result<()> {
     let tok = Tokenizer::from_gguf(&g)?;
     let text = if std::env::var("CHAT").is_ok() {
         let cfg = inferr_cuda::model::Config::from_gguf(&g)?;
-        let (head, opener) = inferr_cuda::engine::chat_template(
-            cfg.arch,
-            &[("user".into(), a.prompt.clone())],
-            false,
-        );
+        let chat = inferr_cuda::chat::ChatFormat::from_gguf(&g, cfg.arch, &tok)?;
+        let (head, opener) = chat.render(&[("user".into(), a.prompt.clone())], false)?;
         head + &opener
     } else {
         a.prompt.clone()
@@ -70,6 +67,7 @@ fn main() -> Result<()> {
     eprintln!("prompt tokens: {}", ids.len());
     match a.cmd.as_str() {
         "tok" => cmd_tok(&a, &g, &tok, &ids),
+        "tmpl" => cmd_tmpl(&a, &g, &tok, &ids),
         "ref" => cmd_ref(&a, &g, &tok, &ids),
         "mvbench" => cmd_mvbench(&a, &g, &tok, &ids),
         "check" => cmd_check(&a, &g, &tok, &ids),
@@ -400,5 +398,29 @@ fn cmd_cachetest(a: &Args, g: &Gguf, _tok: &Tokenizer, ids: &[u32]) -> Result<()
             tf * 1e3
         );
     }
+    Ok(())
+}
+
+/// Built-in chat format vs the GGUF's own template on a sample conversation.
+fn cmd_tmpl(a: &Args, g: &Gguf, tok: &Tokenizer, _ids: &[u32]) -> Result<()> {
+    let arch = inferr_cuda::model::Config::from_gguf(g)?.arch;
+    let msgs: Vec<(String, String)> = vec![
+        ("system".into(), "Be brief.".into()),
+        ("user".into(), a.prompt.clone()),
+        ("assistant".into(), "Paris.".into()),
+        ("user".into(), "And Japan?".into()),
+    ];
+    let (bh, bo) = inferr_cuda::chat::builtin(arch, &msgs, false);
+    unsafe { std::env::set_var("INFERR_CHAT_TEMPLATE", "gguf") };
+    let gguf = inferr_cuda::chat::ChatFormat::from_gguf(g, arch, tok)?;
+    let (jh, jo) = gguf.render(&msgs, false)?;
+    let same = bh.clone() + &bo == jh.clone() + &jo;
+    println!(
+        "--- built-in
+{bh}{bo}
+--- gguf template
+{jh}{jo}
+--- identical: {same}"
+    );
     Ok(())
 }

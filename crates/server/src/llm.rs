@@ -32,7 +32,9 @@ impl Llm {
             let init = || -> Result<(Engine, Tokenizer)> {
                 let g = Gguf::open(path.as_ref())?;
                 let tok = Tokenizer::from_gguf(&g)?;
-                let mut e = Engine::new(CudaModel::load(&g, ctx)?, &tok)?;
+                let arch = inferr_cuda::model::Config::from_gguf(&g)?.arch;
+                let chat = inferr_cuda::chat::ChatFormat::from_gguf(&g, arch, &tok)?;
+                let mut e = Engine::new(CudaModel::load(&g, ctx)?, &tok, chat)?;
                 e.warm_up()?;
                 Ok((e, tok))
             };
@@ -87,8 +89,12 @@ fn run(e: &mut Engine, tok: &Tokenizer, job: &Job) -> Result<()> {
     };
     // the system message is shared across conversations: give it its own cache snapshot
     if msgs.len() > 1 && msgs[0].0 == "system" {
-        p.cache_points
-            .push(tok.encode(&e.chat_head(&msgs[..1], cp.thinking)).len());
+        // common token prefix: some templates fold the system text into the first user turn
+        let head = tok.encode(&e.chat_head(&msgs[..1], cp.thinking));
+        let shared = head.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+        if shared > 0 {
+            p.cache_points.push(shared);
+        }
     }
     let mut pending: Vec<u8> = vec![];
     let st = e.generate(&ids, &p, |t| {

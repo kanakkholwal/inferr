@@ -132,3 +132,36 @@ pub fn generate(
     out.truncate(n_new);
     Ok((out, st))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::NgramDraft;
+
+    fn feed(toks: &[u32]) -> NgramDraft {
+        let mut d = NgramDraft::new(4);
+        for i in 1..=toks.len() {
+            d.push(&toks[..i]);
+        }
+        d
+    }
+
+    #[test]
+    fn drafts_the_continuation_of_a_repeated_phrase() {
+        // "a b c d e ... a b" should draft "c d e"
+        let ctx = [1, 2, 3, 4, 5, 9, 9, 1, 2];
+        assert_eq!(feed(&ctx).draft(&ctx, 3), vec![3, 4, 5]);
+    }
+
+    #[test]
+    fn no_draft_without_a_two_token_match() {
+        let ctx = [1, 2, 3, 4, 7, 3];
+        assert!(feed(&ctx).draft(&ctx, 3).is_empty());
+    }
+
+    #[test]
+    fn draft_never_reads_past_the_context() {
+        let ctx = [5, 6, 5, 6];
+        let d = feed(&ctx).draft(&ctx, 8);
+        assert!(d.len() <= 2 && !d.is_empty(), "{d:?}");
+    }
+}

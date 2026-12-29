@@ -1,5 +1,5 @@
+use crate::chat::ChatFormat;
 use crate::cuda::{CudaModel, NT_MAX, Snapshot, StepKind};
-use crate::model::Arch;
 use crate::spec::NgramDraft;
 use crate::tokenizer::Tokenizer;
 use anyhow::Result;
@@ -54,10 +54,11 @@ pub struct Engine {
     cache: Vec<(Snapshot, u64)>,
     cache_cap: usize,
     clock: u64,
+    chat: ChatFormat,
 }
 
 impl Engine {
-    pub fn new(m: CudaModel, tok: &Tokenizer) -> Result<Self> {
+    pub fn new(m: CudaModel, tok: &Tokenizer, chat: ChatFormat) -> Result<Self> {
         let mut stops: Vec<u32> = tok.eos.into_iter().collect();
         for s in ["<|im_end|>", "<|endoftext|>", "<|end|>", "<turn|>"] {
             if let Some(id) = tok.token_id(s) {
@@ -82,6 +83,7 @@ impl Engine {
         }
         let mb = crate::settings::get().cache_mb;
         Ok(Engine {
+            chat,
             m,
             ctx: vec![],
             stops,
@@ -105,7 +107,21 @@ impl Engine {
     }
 
     fn render(&self, msgs: &[(String, String)], thinking: bool) -> (String, String) {
-        chat_template(self.m.cfg.arch, msgs, thinking)
+        self.chat.render(msgs, thinking).unwrap_or_else(|e| {
+            eprintln!("chat template failed ({e:#}); using the raw messages");
+            (
+                msgs.iter()
+                    .map(|m| {
+                        format!(
+                            "{}: {}
+",
+                            m.0, m.1
+                        )
+                    })
+                    .collect(),
+                "assistant: ".into(),
+            )
+        })
     }
 
     fn cache_put(&mut self, snap: Snapshot) {
@@ -352,65 +368,4 @@ fn sample(logits: &[f32], p: &GenParams, rng: &mut u64) -> u32 {
         }
     }
     idx[cut - 1]
-}
-
-/// (rendered messages, generation opener) for a model family. History assistant turns repeat the
-/// opener's think block so the next request's prompt extends the cached tokens and skips re-prefill.
-pub fn chat_template(arch: Arch, msgs: &[(String, String)], thinking: bool) -> (String, String) {
-    let mut s = String::new();
-    if arch == Arch::Gemma4 {
-        s.push_str("<bos>");
-        for (role, content) in msgs {
-            let role = if role == "assistant" {
-                "model"
-            } else {
-                role.as_str()
-            };
-            s.push_str(&format!(
-                "<|turn>{role}
-{content}<turn|>
-"
-            ));
-        }
-        return (
-            s,
-            "<|turn>model
-"
-            .into(),
-        );
-    }
-    if arch == Arch::Lfm3 {
-        s.push_str("<|startoftext|>");
-    }
-    let think = match (arch, thinking) {
-        (Arch::Qwen35, false) => {
-            "<think>
-
-</think>
-
-"
-        }
-        (Arch::Lfm3, false) => "<think></think>",
-        (Arch::Lfm3, true) => "<think>",
-        _ => "",
-    };
-    for (role, content) in msgs {
-        let pre = if role == "assistant" && !thinking {
-            think
-        } else {
-            ""
-        };
-        s.push_str(&format!(
-            "<|im_start|>{role}
-{pre}{content}<|im_end|>
-"
-        ));
-    }
-    (
-        s,
-        format!(
-            "<|im_start|>assistant
-{think}"
-        ),
-    )
 }
