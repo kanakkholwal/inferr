@@ -162,19 +162,17 @@ mod gemm;
 impl CudaModel {
     /// Prompt ingestion: GEMM chunks for the bulk, decode graphs for the last <= 16 tokens.
     pub fn prefill_big(&self, toks: &[u32], pos0: usize) -> Result<()> {
-        let tail = toks.len().min(NT_MAX);
-        let bulk = toks.len() - tail;
-        if bulk > 0 {
-            self.prefill_bulk(&toks[..bulk], pos0)?;
-        } else if pos0 == 0 {
-            self.reset_state()?;
-        }
-        self.prefill_small(&toks[bulk..], pos0 + bulk, NT_MAX)
+        self.bulk(toks, pos0, true)
     }
 
     /// GEMM-only ingestion of all `toks` from `pos0`. Ends with every token committed (no pending
     /// speculative log), which is the state a prompt-cache snapshot needs.
     pub fn prefill_bulk(&self, toks: &[u32], pos0: usize) -> Result<()> {
+        self.bulk(toks, pos0, false)
+    }
+
+    /// `head`: also compute the last token's logits and seat the first generated token.
+    fn bulk(&self, toks: &[u32], pos0: usize, head: bool) -> Result<()> {
         self.ensure_ctx(pos0 + toks.len() + NT_MAX)?;
         let recurrent = self
             .layers
@@ -221,7 +219,10 @@ impl CudaModel {
                     )?
                 };
             }
-            self.prefill_chunk(&p, n)?;
+            let cur = self.prefill_chunk(&p, n)?;
+            if head && i + n == toks.len() {
+                self.chunk_head(&p, n, cur)?;
+            }
             if fresh && i == 0 && crate::settings::get().verbose {
                 self.stream.synchronize()?;
                 let free1 = self.ctx.mem_get_info().map(|m| m.0).unwrap_or(0);
@@ -299,8 +300,9 @@ impl CudaModel {
 /// smem bytes). Mirrors MmaCfg in prefill.cu (64 query rows per block).
 fn mma_attn(hd: usize) -> (u32, u32) {
     let od = hd.min(256);
-    let kc = if hd > 256 { 16 } else { 32 };
-    let smem = (64 * (hd + 8) + kc * (hd + 8) + kc * (od + 8)) * 2;
+    let kc = if hd >= 256 { 16 } else { 32 };
+    let stages = if hd > 256 { 1 } else { 2 };
+    let smem = (64 * (hd + 8) + stages * kc * (hd + 8 + od + 8)) * 2;
     ((hd / od) as u32, smem as u32)
 }
 

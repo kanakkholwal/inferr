@@ -56,36 +56,74 @@ extern "C" __global__ void deq_f16(Mat m, u16* out) {
 }
 
 
-// Block per token: residual update (optional post-norm of f), then pre-norm -> fp16 GEMM input.
-extern "C" __global__ void prep_f16(Pro p, int K, u16* xh) {
-    __shared__ float red[32];
-    const int t = blockIdx.x;
-    if (p.mode == 0) {
-        for (int i = threadIdx.x; i < K; i += blockDim.x) xh[(size_t)t * K + i] = f2h(p.in[(size_t)t * K + i]);
-        return;
-    }
+// prep_f16 for rows too wide for registers: re-reads f and xres per pass.
+__device__ void prep_rows(const Pro& p, int K, u16* xh, float* red) {
+    const size_t o = (size_t)blockIdx.x * K;
     float rf = 1.f;
     if (p.f && p.pw) {
         float ss = 0.f;
-        for (int i = threadIdx.x; i < K; i += blockDim.x) { const float v = p.f[(size_t)t * K + i]; ss += v * v; }
+        for (int i = threadIdx.x; i < K; i += blockDim.x) { const float v = p.f[o + i]; ss += v * v; }
         rf = rsqrtf(block_sum(ss, red) / K + p.eps);
     }
     const float sc = p.scale != 0.f ? p.scale : 1.f;
     float ss = 0.f;
     for (int i = threadIdx.x; i < K; i += blockDim.x) {
-        float v = p.xres[(size_t)t * K + i];
-        if (p.f) v += p.f[(size_t)t * K + i] * (p.pw ? rf * p.pw[i] : 1.f);
+        float v = p.xres[o + i];
+        if (p.f) v += p.f[o + i] * (p.pw ? rf * p.pw[i] : 1.f);
         v *= sc;
-        if (p.xout) p.xout[(size_t)t * K + i] = v;
+        if (p.xout) p.xout[o + i] = v;
         ss += v * v;
     }
     const float rn = p.nw ? rsqrtf(block_sum(ss, red) / K + p.eps) : 1.f;
     __syncthreads();
     for (int i = threadIdx.x; i < K; i += blockDim.x) {
-        float v = p.xres[(size_t)t * K + i];
-        if (p.f) v += p.f[(size_t)t * K + i] * (p.pw ? rf * p.pw[i] : 1.f);
+        float v = p.xres[o + i];
+        if (p.f) v += p.f[o + i] * (p.pw ? rf * p.pw[i] : 1.f);
         v *= sc;
-        xh[(size_t)t * K + i] = f2h(p.nw ? v * rn * p.nw[i] : v);
+        xh[o + i] = f2h(p.nw ? v * rn * p.nw[i] : v);
+    }
+}
+
+#define PREP_V 16
+
+// Block per token: residual update (optional post-norm of f), then pre-norm -> fp16 GEMM input.
+// Rows up to PREP_V * blockDim stay in registers: re-reading f and xres per pass cost 3-5 row reads.
+extern "C" __global__ void prep_f16(Pro p, int K, u16* xh) {
+    __shared__ float red[32];
+    const int t = blockIdx.x;
+    const size_t o = (size_t)t * K;
+    if (p.mode == 0) {
+        for (int i = threadIdx.x; i < K; i += blockDim.x) xh[o + i] = f2h(p.in[o + i]);
+        return;
+    }
+    if (K > PREP_V * (int)blockDim.x) { prep_rows(p, K, xh, red); return; }
+    float v[PREP_V], ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < PREP_V; j++) {
+        const int i = threadIdx.x + j * blockDim.x;
+        v[j] = p.f && i < K ? p.f[o + i] : 0.f;
+        ss += v[j] * v[j];
+    }
+    const float rf = p.f && p.pw ? rsqrtf(block_sum(ss, red) / K + p.eps) : 1.f;
+    const float sc = p.scale != 0.f ? p.scale : 1.f;
+    ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < PREP_V; j++) {
+        const int i = threadIdx.x + j * blockDim.x;
+        if (i < K) {
+            float x = p.xres[o + i];
+            if (p.f) x += v[j] * (p.pw ? rf * p.pw[i] : 1.f);
+            x *= sc;
+            if (p.xout) p.xout[o + i] = x;
+            v[j] = x;
+            ss += x * x;
+        }
+    }
+    const float rn = p.nw ? rsqrtf(block_sum(ss, red) / K + p.eps) : 1.f;
+#pragma unroll
+    for (int j = 0; j < PREP_V; j++) {
+        const int i = threadIdx.x + j * blockDim.x;
+        if (i < K) xh[o + i] = f2h(p.nw ? v[j] * rn * p.nw[i] : v[j]);
     }
 }
 
@@ -145,51 +183,64 @@ extern "C" __global__ void embed_n(Mat m, const int* tok, float* x, float scale)
     }
 }
 
-// LFM short conv over n tokens.
-extern "C" __global__ void shortconv_n(const float* bcx, const float* w, float* ring, float* y, const int* pos, int E, int L, int slots, int n) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= E) return;
-    const int pos0 = *pos;
-    float wr[16];
-    for (int k = 0; k < L; k++) wr[k] = w[c * L + k];
-    for (int t = 0; t < n; t++) {
-        const int P = pos0 + t;
-        const float* row = bcx + (size_t)t * 3 * E;
-        float acc = row[c] * row[2 * E + c] * wr[L - 1];
-        for (int j = 1; j < L; j++) {
-            const int pp = P - j;
-            if (pp < 0) break;
-            float v;
-            if (pp >= pos0) { const float* r2 = bcx + (size_t)(pp - pos0) * 3 * E; v = r2[c] * r2[2 * E + c]; }
-            else v = ring[(size_t)(pp % slots) * E + c];
-            acc += v * wr[L - 1 - j];
-        }
-        y[(size_t)t * E + c] = row[E + c] * acc;
+#define CONV_T 16
+#define CONV_LMAX 8
+
+// Conv input at chunk token t: LFM's B*x gate, or the GDN projection itself.
+template <bool LFM>
+__device__ __forceinline__ float conv_src(const float* s, int stride, int C, int t, int c) {
+    const float* r = s + (size_t)t * stride;
+    return LFM ? r[c] * r[2 * C + c] : r[c];
+}
+
+// Causal depthwise conv, thread per (channel, CONV_T tokens); thread per channel over the whole chunk
+// left 16 SMs idle (LFM3 conv 1.1 ms/layer). Window shifts through registers: constant indices only.
+template <bool LFM>
+__device__ void conv_body(const float* s, int stride, const float* w, const float* ring, float* y, int pos0, int C, int L, int slots, int n) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, t0 = blockIdx.y * CONV_T;
+    if (c >= C) return;
+    float wr[CONV_LMAX], win[CONV_LMAX];
+#pragma unroll
+    for (int k = 0; k < CONV_LMAX; k++) {
+        const int kk = k - (CONV_LMAX - L);
+        wr[k] = kk >= 0 ? w[c * L + kk] : 0.f;
+        win[k] = 0.f;
+        const int r = t0 - (CONV_LMAX - 1) + k, pp = pos0 + r;
+        if (k < CONV_LMAX - 1 && kk >= 0 && pp >= 0)
+            win[k] = r >= 0 ? conv_src<LFM>(s, stride, C, r, c) : ring[(size_t)(pp % slots) * C + c];
     }
-    for (int t = max(0, n - slots); t < n; t++) {
-        const float* row = bcx + (size_t)t * 3 * E;
-        ring[(size_t)((pos0 + t) % slots) * E + c] = row[c] * row[2 * E + c];
+    const int t1 = min(t0 + CONV_T, n);
+    for (int t = t0; t < t1; t++) {
+        win[CONV_LMAX - 1] = conv_src<LFM>(s, stride, C, t, c);
+        float acc = 0.f;
+#pragma unroll
+        for (int k = 0; k < CONV_LMAX; k++) acc += win[k] * wr[k];
+        y[(size_t)t * C + c] = LFM ? s[(size_t)t * stride + C + c] * acc : acc / (1.f + __expf(-acc));
+#pragma unroll
+        for (int k = 0; k < CONV_LMAX - 1; k++) win[k] = win[k + 1];
     }
 }
 
-extern "C" __global__ void gdn_conv_n(const float* proj, int stride, const float* w, float* ring, float* y, const int* pos, int C, int L, int slots, int n) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= C) return;
-    const int pos0 = *pos;
-    float wr[8];
-    for (int k = 0; k < L; k++) wr[k] = w[c * L + k];
-    for (int t = 0; t < n; t++) {
-        const int P = pos0 + t;
-        float acc = proj[(size_t)t * stride + c] * wr[L - 1];
-        for (int j = 1; j < L; j++) {
-            const int pp = P - j;
-            if (pp < 0) break;
-            const float v = pp >= pos0 ? proj[(size_t)(pp - pos0) * stride + c] : ring[(size_t)(pp % slots) * C + c];
-            acc += v * wr[L - 1 - j];
-        }
-        y[(size_t)t * C + c] = acc / (1.f + __expf(-acc));
-    }
-    for (int t = max(0, n - slots); t < n; t++) ring[(size_t)((pos0 + t) % slots) * C + c] = proj[(size_t)t * stride + c];
+// Ring keeps the last `slots` conv inputs. Separate launch: in the conv kernel it raced with blocks
+// still reading the previous chunk's tail from the ring when the chunk is under 64 tokens.
+template <bool LFM>
+__device__ void conv_ring_body(const float* s, int stride, float* ring, int pos0, int C, int slots, int n) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, t = max(0, n - slots) + blockIdx.y;
+    if (c >= C || t >= n) return;
+    ring[(size_t)((pos0 + t) % slots) * C + c] = conv_src<LFM>(s, stride, C, t, c);
+}
+
+extern "C" __global__ void shortconv_n(const float* bcx, const float* w, const float* ring, float* y, const int* pos, int E, int L, int slots, int n) {
+    conv_body<true>(bcx, 3 * E, w, ring, y, *pos, E, L, slots, n);
+}
+extern "C" __global__ void shortconv_ring_n(const float* bcx, float* ring, const int* pos, int E, int slots, int n) {
+    conv_ring_body<true>(bcx, 3 * E, ring, *pos, E, slots, n);
+}
+extern "C" __global__ void gdn_conv_n(const float* proj, int stride, const float* w, const float* ring, float* y, const int* pos, int C, int L, int slots, int n) {
+    conv_body<false>(proj, stride, w, ring, y, *pos, C, L, slots, n);
+}
+extern "C" __global__ void gdn_conv_ring_n(const float* proj, int stride, float* ring, const int* pos, int C, int slots, int n) {
+    conv_ring_body<false>(proj, stride, ring, *pos, C, slots, n);
 }
 
 // Prefill recurrence params; a different layout from decode.cu's GdnP, hence the name.
@@ -485,11 +536,22 @@ __device__ __forceinline__ void ldm_x2t(u32& r0, u32& r1, const u16* p) {
 }
 __device__ __forceinline__ u32 pack_h2(float lo, float hi) { return (u32)f2h(lo) | ((u32)f2h(hi) << 16); }
 
+// 16-byte global -> shared copy that bypasses registers; ok = false zero-fills (no bytes read).
+__device__ __forceinline__ void cp_async16(void* dst, const void* src, bool ok) {
+    const u32 a = (u32)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(src), "r"(ok ? 16 : 0));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;"); }
+template <int N> __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N)); }
+
+// Mirrored by mma_attn() in prefill/mod.rs. ST = K/V smem stages: 2 overlaps the next chunk's load
+// with this chunk's math (one block per SM, so a lone stage stalled on every load); HD 512 has no room.
 template <int HD_> struct MmaCfg {
     static constexpr int OD = HD_ > 256 ? 256 : HD_;   // output dims per block
-    static constexpr int KCM = HD_ > 256 ? 16 : 32;    // keys per smem chunk
+    static constexpr int KCM = HD_ >= 256 ? 16 : 32;   // keys per smem chunk
+    static constexpr int ST = HD_ > 256 ? 1 : 2;
     static constexpr int QS = HD_ + 8, VS = OD + 8;     // smem row strides (16B aligned, bank-spread)
-    static constexpr int SMEM = (64 * QS + KCM * QS + KCM * VS) * 2;
+    static constexpr int SMEM = (64 * QS + ST * KCM * (QS + VS)) * 2;
 };
 
 template <int HD_>
@@ -498,8 +560,8 @@ __device__ void attn_m_body(const AttnN& a) {
     constexpr int OD = C::OD, KCM = C::KCM, QS = C::QS, VS = C::VS, TQM = 64 / GQA, NJ = KCM / 8, NO = OD / 8;
     extern __shared__ __align__(16) u16 smm[];
     u16* qs = smm;
-    u16* ks = qs + 64 * QS;
-    u16* vs = ks + KCM * QS;
+    u16* ks0 = qs + 64 * QS;
+    u16* vs0 = ks0 + C::ST * KCM * QS;
     const int kh = blockIdx.x, t0 = blockIdx.y * TQM, d0 = blockIdx.z * OD;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tq = lane & 3;
     const int pos0 = *a.pos;
@@ -526,21 +588,31 @@ __device__ void attn_m_body(const AttnN& a) {
     float o[NO][4], m[2] = {-1e30f, -1e30f}, l[2] = {0.f, 0.f};
 #pragma unroll
     for (int j = 0; j < NO; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
-    for (int c0 = lo_first; c0 <= Plast; c0 += KCM) {
-        __syncthreads();
+    auto load = [&](int c0, int b) {
+        u16* ks = ks0 + b * KCM * QS;
+        u16* vs = vs0 + b * KCM * VS;
         for (int i = threadIdx.x; i < KCM * (HD_ / 8); i += blockDim.x) {
             const int r = i / (HD_ / 8), d = (i % (HD_ / 8)) * 8, p = c0 + r;
-            uint4 kv = make_uint4(0, 0, 0, 0);
-            if (p <= Plast) kv = *(const uint4*)(a.kc + ((size_t)(p % a.cap) * a.nkv + kh) * HD_ + d);
-            *(uint4*)&ks[r * QS + d] = kv;
+            cp_async16(&ks[r * QS + d], a.kc + ((size_t)(max(p, 0) % a.cap) * a.nkv + kh) * HD_ + d, p <= Plast);
         }
         for (int i = threadIdx.x; i < KCM * (OD / 8); i += blockDim.x) {
             const int r = i / (OD / 8), d = (i % (OD / 8)) * 8, p = c0 + r;
-            uint4 vv = make_uint4(0, 0, 0, 0);
-            if (p <= Plast) vv = *(const uint4*)(a.vc + ((size_t)(p % a.cap) * a.nkv + kh) * HD_ + d0 + d);
-            *(uint4*)&vs[r * VS + d] = vv;
+            cp_async16(&vs[r * VS + d], a.vc + ((size_t)(max(p, 0) % a.cap) * a.nkv + kh) * HD_ + d0 + d, p <= Plast);
+        }
+        cp_async_commit();
+    };
+    load(lo_first, 0);
+    for (int c0 = lo_first, it = 0; c0 <= Plast; c0 += KCM, it++) {
+        const int b = C::ST == 2 ? it & 1 : 0;
+        if (C::ST == 2 && c0 + KCM <= Plast) {
+            load(c0 + KCM, b ^ 1);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
         }
         __syncthreads();
+        const u16* ks = ks0 + b * KCM * QS;
+        const u16* vs = vs0 + b * KCM * VS;
         float sc[NJ][4];
 #pragma unroll
         for (int j = 0; j < NJ; j++) sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.f;
@@ -603,6 +675,8 @@ __device__ void attn_m_body(const AttnN& a) {
                 mma_f16(o[j], a0, a1, a2, a3, b0, b1);
             }
         }
+        __syncthreads();
+        if (C::ST == 1 && c0 + KCM <= Plast) load(c0 + KCM, 0);
     }
 #pragma unroll
     for (int h = 0; h < 2; h++) {
@@ -635,6 +709,16 @@ extern "C" __global__ void __launch_bounds__(128) attn_m2(AttnN a) { attn_m_body
 #endif
 
 extern "C" __global__ void set_int(int* p, int v) { *p = v; }
+
+// Seats the bulk path's first generated token like a chained argmax, minus the GDN log bookkeeping
+// (bulk commits state directly, so commit stays 0); undoes the phase flip of the unchained argmax.
+extern "C" __global__ void seat_tok(const int* out_tok, int* tok, int* pos, int* hist, int* phase, int advance) {
+    const int p = *pos + advance;
+    tok[0] = out_tok[0];
+    hist[p] = out_tok[0];
+    *pos = p;
+    *phase ^= 1;
+}
 
 // GEMM fp16 output [n][rows] -> f32 dst rows with stride ldc
 extern "C" __global__ void h2f_strided(const u16* src, int rows, int n, float* dst, int ldc) {

@@ -3,6 +3,11 @@ use super::*;
 impl CudaModel {
     pub fn load(g: &Gguf, max_ctx: usize) -> Result<Self> {
         let cfg = Config::from_gguf(g)?;
+        anyhow::ensure!(
+            cfg.conv_l.max(cfg.gdn_conv) <= 8,
+            "conv kernel of {} taps; the prefill conv holds at most 8",
+            cfg.conv_l.max(cfg.gdn_conv)
+        );
         // Decision (code): keep CUDA lazy module loading. EAGER made first launches fast but loads every
         // cuBLAS kernel into VRAM (~+200 MB); callers warm up instead (Engine::warm_up, gen).
         if !crate::settings::get().spin {

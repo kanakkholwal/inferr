@@ -3,7 +3,8 @@ use super::*;
 
 impl CudaModel {
     /// One chunk of n <= np tokens at device pos; leaves KV / rings / GDN state advanced (committed).
-    pub(in crate::cuda) fn prefill_chunk(&self, p: &Prefill, n: usize) -> Result<()> {
+    /// Runs every layer over the chunk; returns the residual buffer index holding the final rows.
+    pub(in crate::cuda) fn prefill_chunk(&self, p: &Prefill, n: usize) -> Result<usize> {
         let c = &self.cfg;
         let e = c.n_embd;
         let eps = c.eps;
@@ -67,7 +68,63 @@ impl CudaModel {
         // GDN state is committed directly; nothing pending for the next step
         let (cm, zero) = (self.ctl_p(CTL_COMMIT), 0i32);
         let cfg = lc((1, 1, 1), 1);
-        launch!(self, &p.k.f["set_int"], cfg, "commit0"; &cm, &zero)
+        launch!(self, &p.k.f["set_int"], cfg, "commit0"; &cm, &zero)?;
+        Ok(cur)
+    }
+
+    /// Logits of the chunk's last token and the first generated token, from the final residual rows.
+    /// Decision (code): replaces running the prompt's last NT_MAX tokens through the decode graphs,
+    /// a whole weight pass for 16 tokens (Qwen3.5 ~45 ms of a 550 ms prompt).
+    pub(in crate::cuda) fn chunk_head(&self, p: &Prefill, n: usize, cur: usize) -> Result<()> {
+        let c = &self.cfg;
+        let off = ((n - 1) * c.n_embd * 4) as u64;
+        let (tail, post, scale) = self.layers.last().unwrap().tail();
+        let f = match tail {
+            Tail::Ple => self.p(&p.pe2buf),
+            Tail::Ffn => self.p(&p.fbuf),
+        };
+        let pro = Pro {
+            mode: 1,
+            xres: self.p(&p.x[cur]) + off,
+            f: f + off,
+            pw: post.map_or(0, |w| self.p(w)),
+            nw: self.p(&self.out_norm),
+            eps: c.eps,
+            scale,
+            ..Default::default()
+        };
+        let kn = self.kernels(1)?;
+        let mut head = self.head.as_ref().unwrap_or(&self.emb).mat;
+        head.rows = c.n_vocab as i32;
+        let seg = Seg {
+            m: head,
+            out: self.p(&self.logits),
+            out_stride: c.n_vocab as i32,
+        };
+        self.matvec(&kn, pro, &[seg], c.n_embd, false, "head")?;
+        let (out, tok, pos, hist, phase) = (
+            self.ctl_p(CTL_OUT),
+            self.ctl_p(CTL_TOK),
+            self.ctl_p(CTL_POS),
+            self.p(&self.hist),
+            self.p(&self.phase),
+        );
+        let ap = ArgP {
+            logits: self.p(&self.logits),
+            n: c.n_vocab as i32,
+            out_tok: out,
+            tok,
+            pos,
+            hist,
+            rows: 1,
+            chain: 0,
+            advance: 0,
+            commit: self.ctl_p(CTL_COMMIT),
+            phase,
+        };
+        self.op(&kn.argmax, lc((1, 1, 1), 1024), "argmax", ap)?;
+        let adv = n as i32;
+        launch!(self, &p.k.f["seat_tok"], lc((1, 1, 1), 1), "argmax"; &out, &tok, &pos, &hist, &phase, &adv)
     }
 
     /// FFN over a chunk and, for Gemma 4, the per-layer embedding block. Returns the new
@@ -161,8 +218,8 @@ impl CudaModel {
         self.gemm(p, in_proj, n, Out::F32(proj), 3 * e)?;
         let (cw, rg, y) = (self.p(w), self.p(ring), self.p(&p.y32));
         let (ei, li, slots) = (e as i32, c.conv_l as i32, CONV_SLOTS);
-        let cfg = lc1(e, 256);
-        launch!(self, &p.k.f["shortconv_n"], cfg, "conv"; &proj, &cw, &rg, &y, &pos, &ei, &li, &slots, &ni)?;
+        launch!(self, &p.k.f["shortconv_n"], conv_grid(e, n), "conv"; &proj, &cw, &rg, &y, &pos, &ei, &li, &slots, &ni)?;
+        launch!(self, &p.k.f["shortconv_ring_n"], ring_grid(e, n), "conv"; &proj, &rg, &pos, &ei, &slots, &ni)?;
         self.prep_plain(p, y, e, n)?;
         self.gemm(p, out_proj, n, Out::F32(self.p(&p.obuf)), e)?;
         Ok(())
@@ -220,8 +277,8 @@ impl CudaModel {
         )?;
         let (cw, rg, gc) = (self.p(conv_w), self.p(ring), self.p(&p.gconv));
         let (st_i, cd_i, l_i, slots) = (stride as i32, cd as i32, c.gdn_conv as i32, CONV_SLOTS);
-        let cfg = lc1(cd, 256);
-        launch!(self, &p.k.f["gdn_conv_n"], cfg, "gdn_conv"; &proj, &st_i, &cw, &rg, &gc, &pos, &cd_i, &l_i, &slots, &ni)?;
+        launch!(self, &p.k.f["gdn_conv_n"], conv_grid(cd, n), "gdn_conv"; &proj, &st_i, &cw, &rg, &gc, &pos, &cd_i, &l_i, &slots, &ni)?;
+        launch!(self, &p.k.f["gdn_conv_ring_n"], ring_grid(cd, n), "gdn_conv"; &proj, &st_i, &rg, &pos, &cd_i, &slots, &ni)?;
         let gp = GdnN {
             conv: gc,
             proj,
@@ -402,4 +459,19 @@ impl CudaModel {
         self.gemm(p, wo, n, Out::F32(self.p(&p.obuf)), e)?;
         Ok(())
     }
+}
+
+/// Tokens per thread in the prefill conv kernels (CONV_T in prefill.cu); taps must fit CONV_LMAX (8).
+const CONV_T: usize = 16;
+
+fn conv_grid(channels: usize, n: usize) -> LaunchConfig {
+    lc(
+        (channels.div_ceil(128) as u32, n.div_ceil(CONV_T) as u32, 1),
+        128,
+    )
+}
+
+fn ring_grid(channels: usize, n: usize) -> LaunchConfig {
+    let rows = n.min(CONV_SLOTS as usize);
+    lc((channels.div_ceil(128) as u32, rows as u32, 1), 128)
 }
