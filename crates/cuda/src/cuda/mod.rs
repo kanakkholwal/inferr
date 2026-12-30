@@ -436,6 +436,8 @@ pub struct CudaModel {
     obuf: CudaSlice<f32>,
     proj: CudaSlice<f32>,
     ybuf: CudaSlice<f32>,
+    /// roped queries for the tensor-core attention of multi-token steps
+    qtc: CudaSlice<f32>,
     gconv: CudaSlice<f32>,
     gout: CudaSlice<f32>,
     act: CudaSlice<f32>,

@@ -421,6 +421,8 @@ struct AttnN {
     float* out;      // [n][nh*HD_], gated
     int nh; int nkv; int n;
     float scale;     // 0 = 1/sqrt(HD_)
+    float* part;     // attn_m key splits > 1: [n][nh][ksplit][HD_+2] (m, l, unnormalized o)
+    int ksplit;
 };
 
 #define TQ 8      // tokens per block
@@ -562,7 +564,8 @@ __device__ void attn_m_body(const AttnN& a) {
     u16* qs = smm;
     u16* ks0 = qs + 64 * QS;
     u16* vs0 = ks0 + C::ST * KCM * QS;
-    const int kh = blockIdx.x, t0 = blockIdx.y * TQM, d0 = blockIdx.z * OD;
+    constexpr int ZS = HD_ / OD;
+    const int kh = blockIdx.x, t0 = blockIdx.y * TQM, d0 = (blockIdx.z % ZS) * OD, kz = blockIdx.z / ZS;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tq = lane & 3;
     const int pos0 = *a.pos;
     const float scale = a.scale > 0.f ? a.scale : rsqrtf((float)HD_);
@@ -585,6 +588,9 @@ __device__ void attn_m_body(const AttnN& a) {
     }
     const int Plast = pos0 + min(t0 + TQM, a.n) - 1;
     const int lo_first = a.window > 0 ? max(0, pos0 + t0 - a.window + 1) : 0;
+    // this block's keys [cb, ce]: split kz of ksplit, KCM-aligned (decode steps have 1-2 token tiles)
+    const int per = ((Plast - lo_first + a.ksplit) / a.ksplit + KCM - 1) / KCM * KCM;
+    const int cb = lo_first + kz * per, ce = min(Plast, cb + per - 1);
     float o[NO][4], m[2] = {-1e30f, -1e30f}, l[2] = {0.f, 0.f};
 #pragma unroll
     for (int j = 0; j < NO; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
@@ -593,18 +599,18 @@ __device__ void attn_m_body(const AttnN& a) {
         u16* vs = vs0 + b * KCM * VS;
         for (int i = threadIdx.x; i < KCM * (HD_ / 8); i += blockDim.x) {
             const int r = i / (HD_ / 8), d = (i % (HD_ / 8)) * 8, p = c0 + r;
-            cp_async16(&ks[r * QS + d], a.kc + ((size_t)(max(p, 0) % a.cap) * a.nkv + kh) * HD_ + d, p <= Plast);
+            cp_async16(&ks[r * QS + d], a.kc + ((size_t)(max(p, 0) % a.cap) * a.nkv + kh) * HD_ + d, p <= ce);
         }
         for (int i = threadIdx.x; i < KCM * (OD / 8); i += blockDim.x) {
             const int r = i / (OD / 8), d = (i % (OD / 8)) * 8, p = c0 + r;
-            cp_async16(&vs[r * VS + d], a.vc + ((size_t)(max(p, 0) % a.cap) * a.nkv + kh) * HD_ + d0 + d, p <= Plast);
+            cp_async16(&vs[r * VS + d], a.vc + ((size_t)(max(p, 0) % a.cap) * a.nkv + kh) * HD_ + d0 + d, p <= ce);
         }
         cp_async_commit();
     };
-    load(lo_first, 0);
-    for (int c0 = lo_first, it = 0; c0 <= Plast; c0 += KCM, it++) {
+    if (cb <= ce) load(cb, 0);
+    for (int c0 = cb, it = 0; c0 <= ce; c0 += KCM, it++) {
         const int b = C::ST == 2 ? it & 1 : 0;
-        if (C::ST == 2 && c0 + KCM <= Plast) {
+        if (C::ST == 2 && c0 + KCM <= ce) {
             load(c0 + KCM, b ^ 1);
             cp_async_wait<1>();
         } else {
@@ -634,7 +640,7 @@ __device__ void attn_m_body(const AttnN& a) {
 #pragma unroll
             for (int e = 0; e < 4; e++) {
                 const int h = e >> 1, p = c0 + j * 8 + 2 * tq + (e & 1);
-                const bool ok = rv[h] && p >= lo[h] && p <= P[h];
+                const bool ok = rv[h] && p >= lo[h] && p <= P[h] && p <= ce;
                 sc[j][e] = ok ? sc[j][e] : -1e30f;
                 mx[h] = fmaxf(mx[h], sc[j][e]);
             }
@@ -676,7 +682,21 @@ __device__ void attn_m_body(const AttnN& a) {
             }
         }
         __syncthreads();
-        if (C::ST == 1 && c0 + KCM <= Plast) load(c0 + KCM, 0);
+        if (C::ST == 1 && c0 + KCM <= ce) load(c0 + KCM, 0);
+    }
+    if (a.ksplit > 1) {
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            if (!rv[h]) continue;
+            const int r = warp * 16 + g + h * 8, t = t0 + r / GQA, hq = kh * GQA + r % GQA;
+            float* pp = a.part + (((size_t)t * a.nh + hq) * a.ksplit + kz) * (HD_ + 2);
+            if (tq == 0 && d0 == 0) { pp[0] = m[h]; pp[1] = l[h]; }
+#pragma unroll
+            for (int j = 0; j < NO; j++)
+#pragma unroll
+                for (int e = 0; e < 2; e++) pp[2 + d0 + j * 8 + 2 * tq + e] = o[j][h * 2 + e];
+        }
+        return;
     }
 #pragma unroll
     for (int h = 0; h < 2; h++) {
@@ -699,13 +719,37 @@ __device__ void attn_m_body(const AttnN& a) {
     }
 }
 
+// Merges attn_m's key splits: block per (token, head), thread per dim; applies the gate.
+template <int HD_>
+__device__ void attn_merge_body(const AttnN& a) {
+    const int row = blockIdx.x, t = row / a.nh, hq = row % a.nh;
+    const float* pp = a.part + (size_t)row * a.ksplit * (HD_ + 2);
+    float M = -1e30f;
+    for (int s = 0; s < a.ksplit; s++) M = fmaxf(M, pp[s * (HD_ + 2)]);
+    const float* qrow = a.qkv + (size_t)t * a.stride;
+    for (int d = threadIdx.x; d < HD_; d += blockDim.x) {
+        float L = 0.f, A = 0.f;
+        for (int s = 0; s < a.ksplit; s++) {
+            const float* q = pp + s * (HD_ + 2);
+            const float e = __expf(q[0] - M);
+            L += q[1] * e;
+            A += q[2 + d] * e;
+        }
+        float v = A / L;
+        if (a.gate_elem >= 0) v /= 1.f + __expf(-(a.gate_elem > 0 ? qrow[hq * a.q_hs + HD_ + d] : qrow[a.gate_off + hq]));
+        a.out[(size_t)t * a.nh * HD_ + hq * HD_ + d] = v;
+    }
+}
+
 extern "C" __global__ void kv_rope_n(KvP a) { kv_rope_body<HD, NROT>(a); }
+extern "C" __global__ void attn_mm(AttnN a) { attn_merge_body<HD>(a); }
 extern "C" __global__ void __launch_bounds__(256) attn_n(AttnN a) { attn_n_body<HD>(a); }
 extern "C" __global__ void __launch_bounds__(128) attn_m(AttnN a) { attn_m_body<HD>(a); }
 #ifdef HD2
 extern "C" __global__ void kv_rope_n2(KvP a) { kv_rope_body<HD2, NROT2>(a); }
 extern "C" __global__ void __launch_bounds__(256) attn_n2(AttnN a) { attn_n_body<HD2>(a); }
 extern "C" __global__ void __launch_bounds__(128) attn_m2(AttnN a) { attn_m_body<HD2>(a); }
+extern "C" __global__ void attn_mm2(AttnN a) { attn_merge_body<HD2>(a); }
 #endif
 
 extern "C" __global__ void set_int(int* p, int v) { *p = v; }

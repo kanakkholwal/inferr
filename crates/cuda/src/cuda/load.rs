@@ -85,6 +85,7 @@ impl CudaModel {
             obuf: z(nt * e)?,
             proj: z(nt * proj_w)?,
             ybuf: z(nt * cfg.q_dim().max(e).max(cfg.gdn_v_dim()))?,
+            qtc: z(nt * cfg.q_dim())?,
             gconv: z(nt * cfg.gdn_conv_dim().max(1))?,
             gout: z(nt * cfg.gdn_v_dim().max(1))?,
             act: z(nt * cfg.n_ff)?,

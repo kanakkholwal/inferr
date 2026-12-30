@@ -79,6 +79,8 @@ struct AttnN {
     nkv: i32,
     n: i32,
     scale: f32,
+    part: u64,
+    ksplit: i32,
 }
 unsafe impl DeviceRepr for AttnN {}
 

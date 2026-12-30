@@ -96,6 +96,7 @@ impl CudaModel {
             "kv_rope_n",
             "attn_n",
             "attn_m",
+            "attn_mm",
             "set_int",
             "seat_tok",
             "h2f_strided",
@@ -108,6 +109,7 @@ impl CudaModel {
             f.insert("kv_rope_n2", module.load_function("kv_rope_n2")?);
             f.insert("attn_n2", module.load_function("attn_n2")?);
             f.insert("attn_m2", module.load_function("attn_m2")?);
+            f.insert("attn_mm2", module.load_function("attn_mm2")?);
         }
         let smem_of = |hd: usize| {
             ((2 * KC * (hd + 2) + TQ as usize * (c.n_head / c.n_head_kv.max(1)) * hd) * 2) as u32

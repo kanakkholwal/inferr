@@ -558,13 +558,81 @@ impl CudaModel {
     ) -> Result<()> {
         let c = &self.cfg;
         let e = self.cfg.n_embd;
-        let eps = self.cfg.eps;
         let Mixer::Attn {
             wq,
             wk,
             wv,
             wg,
             wo,
+            swa,
+            ..
+        } = &l.mixer
+        else {
+            unreachable!()
+        };
+        let (hd, _) = c.attn_dims(*swa);
+        let (qd, kvd) = (c.n_head * hd, c.n_head_kv * hd);
+        let qw = if c.gate_in_q { 2 * qd } else { qd };
+        let own = wk.is_some();
+        let stride = qw + if own { 2 * kvd } else { 0 } + if wg.is_some() { c.n_head } else { 0 };
+        let mut segs = vec![self.seg(wq, proj, stride)];
+        if let (Some(wk), Some(wv)) = (wk, wv) {
+            segs.push(self.seg(wk, proj + (qw * 4) as u64, stride));
+            segs.push(self.seg(wv, proj + ((qw + kvd) * 4) as u64, stride));
+        }
+        if let Some(wg) = wg {
+            segs.push(self.seg(wg, proj + ((qw + 2 * kvd) * 4) as u64, stride));
+        }
+        self.matvec(kn, pro, &segs, e, false, "qkvg")?;
+        if self.tc_attn(nt) {
+            let pk = self.prefill_kern()?;
+            let (q, y) = (self.p(&self.qtc), self.p(&self.ybuf));
+            // as many key splits as `part` holds (NT_MAX x NSPLIT rows per head), at most 16
+            let ks = (NT_MAX * NSPLIT as usize / nt).min(16);
+            self.attn_tc(&pk, l, nt, proj, pos, q, y, (ks, self.p(&self.part)))?;
+        } else {
+            self.attn_cc(kn, nt, l, proj, pos, stride)?;
+        }
+        let pro = Pro {
+            mode: 0,
+            input: self.p(&self.ybuf),
+            ..Default::default()
+        };
+        self.matvec(
+            kn,
+            pro,
+            &[self.seg(wo, self.p(&self.obuf), e)],
+            qd,
+            false,
+            "o_proj",
+        )
+    }
+
+    /// Steps of mma_min+ tokens use the prefill tensor-core attention: the per-token kernel re-read
+    /// K/V once per token (Gemma 4 attention 24% of a 16-token step). Needs rings with room for nt.
+    fn tc_attn(&self, nt: usize) -> bool {
+        let gqa = self.cfg.n_head / self.cfg.n_head_kv.max(1);
+        nt >= mma_min()
+            && 64 % gqa == 0
+            && !crate::settings::get().attn_scalar
+            && self.swa_room() >= nt
+    }
+
+    /// Per-token CUDA-core attention: rope + KV write fused, splits merged by the last block.
+    fn attn_cc(
+        &self,
+        kn: &Kernels,
+        nt: usize,
+        l: &Layer,
+        proj: u64,
+        pos: u64,
+        stride: usize,
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let eps = c.eps;
+        let Mixer::Attn {
+            wk,
+            wg,
             qn,
             kn: knorm,
             src,
@@ -580,16 +648,6 @@ impl CudaModel {
         let (qd, kvd) = (c.n_head * hd, c.n_head_kv * hd);
         let qw = if c.gate_in_q { 2 * qd } else { qd };
         let own = wk.is_some();
-        let stride = qw + if own { 2 * kvd } else { 0 } + if wg.is_some() { c.n_head } else { 0 };
-        let mut segs = vec![self.seg(wq, proj, stride)];
-        if let (Some(wk), Some(wv)) = (wk, wv) {
-            segs.push(self.seg(wk, proj + (qw * 4) as u64, stride));
-            segs.push(self.seg(wv, proj + ((qw + kvd) * 4) as u64, stride));
-        }
-        if let Some(wg) = wg {
-            segs.push(self.seg(wg, proj + ((qw + 2 * kvd) * 4) as u64, stride));
-        }
-        self.matvec(kn, pro, &segs, e, false, "qkvg")?;
         let a = AttnP {
             qkv: proj,
             stride: stride as i32,
@@ -624,7 +682,7 @@ impl CudaModel {
             part: self.p(&self.part),
             counter: self.p(&self.counter),
             out: self.p(&self.ybuf),
-            nsplit: NSPLIT,
+            nsplit: attn_splits(nt),
             nh: c.n_head as i32,
             nkv: c.n_head_kv as i32,
             scale: c.attn_scale,
@@ -637,25 +695,11 @@ impl CudaModel {
             kn.attn2.as_ref().context("attn2 not compiled")?
         };
         let cfg = LaunchConfig {
-            grid_dim: (c.n_head_kv as u32, NSPLIT as u32, nt as u32),
+            grid_dim: (c.n_head_kv as u32, attn_splits(nt) as u32, nt as u32),
             block_dim: (128, 1, 1),
             shared_mem_bytes: Self::attn_smem(c, nt, hd) as u32,
         };
-        self.op(f, cfg, "attn", a)?;
-        let pro = Pro {
-            mode: 0,
-            input: self.p(&self.ybuf),
-            ..Default::default()
-        };
-        self.matvec(
-            kn,
-            pro,
-            &[self.seg(wo, self.p(&self.obuf), e)],
-            qd,
-            false,
-            "o_proj",
-        )?;
-        Ok(())
+        self.op(f, cfg, "attn", a)
     }
 
     /// Captured graph for a step kind (built on first use). Decision (architecture): one graph of
@@ -681,5 +725,17 @@ impl CudaModel {
         g.upload()?;
         self.graphs.borrow_mut().insert(kind, g.clone());
         Ok(g)
+    }
+}
+
+/// Key splits per (KV head, token) in decode attention. NSPLIT launched n_kv x 8 blocks for one token
+/// (Gemma 4: 16, one per SM, latency-bound). Equal for every step under mma_min: the split count sets
+/// the merge order, and verify steps must match single-token decode bit for bit (spec == greedy).
+fn attn_splits(nt: usize) -> i32 {
+    let wide = NSPLIT * 4;
+    if nt < mma_min() && nt * wide as usize <= NT_MAX * NSPLIT as usize {
+        wide
+    } else {
+        NSPLIT
     }
 }

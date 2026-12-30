@@ -339,25 +339,18 @@ impl CudaModel {
     ) -> Result<()> {
         let c = &self.cfg;
         let e = self.cfg.n_embd;
-        let eps = self.cfg.eps;
-        let ni = n as i32;
         let Mixer::Attn {
             wq,
             wk,
             wv,
             wg,
             wo,
-            qn,
-            kn: knorm,
-            src,
             swa,
             ..
         } = &l.mixer
         else {
             unreachable!()
         };
-        let kv = self.kv_of(*src)?;
-        let (kc, vc, cap) = (&kv.kc, &kv.vc, kv.cap);
         let (hd, _) = c.attn_dims(*swa);
         let (qd, kvd) = (c.n_head * hd, c.n_head_kv * hd);
         let qw = if c.gate_in_q { 2 * qd } else { qd };
@@ -377,6 +370,57 @@ impl CudaModel {
                 stride,
             )?;
         }
+        self.attn_tc(
+            &p.k,
+            l,
+            n,
+            proj,
+            pos,
+            self.p(&p.qbuf),
+            self.p(&p.y32),
+            (1, 0),
+        )?;
+        self.prep_plain(p, self.p(&p.y32), qd, n)?;
+        self.gemm(p, wo, n, Out::F32(self.p(&p.obuf)), e)?;
+        Ok(())
+    }
+
+    /// Rope + KV write and causal attention for `n` tokens whose q/k/v/gate rows are in `proj`
+    /// (row layout of the qkvg projection); writes `out[n][nh * hd]`. Shared by prefill chunks and
+    /// multi-token decode steps; `ksplit` > 1 splits keys across blocks, partials go to `part`.
+    pub(in crate::cuda) fn attn_tc(
+        &self,
+        k: &PrefillKern,
+        l: &Layer,
+        n: usize,
+        proj: u64,
+        pos: u64,
+        qbuf: u64,
+        out: u64,
+        (ksplit, part): (usize, u64),
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let eps = c.eps;
+        let ni = n as i32;
+        let Mixer::Attn {
+            wk,
+            wg,
+            qn,
+            kn: knorm,
+            src,
+            swa,
+            ..
+        } = &l.mixer
+        else {
+            unreachable!()
+        };
+        let kv = self.kv_of(*src)?;
+        let (kc, vc, cap) = (&kv.kc, &kv.vc, kv.cap);
+        let (hd, _) = c.attn_dims(*swa);
+        let (qd, kvd) = (c.n_head * hd, c.n_head_kv * hd);
+        let qw = if c.gate_in_q { 2 * qd } else { qd };
+        let own = wk.is_some();
+        let stride = qw + if own { 2 * kvd } else { 0 } + if wg.is_some() { c.n_head } else { 0 };
         let q_hs = if c.gate_in_q {
             2 * hd as i32
         } else {
@@ -401,7 +445,7 @@ impl CudaModel {
             cap,
             pos,
             eps,
-            q_out: self.p(&p.qbuf),
+            q_out: qbuf,
             nh: c.n_head as i32,
             nkv: c.n_head_kv as i32,
             v_norm: c.v_norm as i32,
@@ -409,9 +453,9 @@ impl CudaModel {
         };
         let heads = c.n_head + if own { c.n_head_kv } else { 0 };
         let cfg = lc((n as u32, (heads as u32).div_ceil(4), 1), 128);
-        launch!(self, &p.k.f[if alt { "kv_rope_n2" } else { "kv_rope_n" }], cfg, "kv_rope"; &kvp)?;
+        launch!(self, &k.f[if alt { "kv_rope_n2" } else { "kv_rope_n" }], cfg, "kv_rope"; &kvp)?;
         let an = AttnN {
-            q: self.p(&p.qbuf),
+            q: qbuf,
             qkv: proj,
             stride: stride as i32,
             q_hs,
@@ -428,35 +472,43 @@ impl CudaModel {
             cap,
             window: if *swa { c.n_swa as i32 } else { 0 },
             pos,
-            out: self.p(&p.y32),
+            out: out,
             nh: c.n_head as i32,
             nkv: c.n_head_kv as i32,
             n: ni,
             scale: c.attn_scale,
+            part,
+            ksplit: 1,
         };
         let gqa = c.n_head / c.n_head_kv.max(1);
         if 64 % gqa == 0 && !crate::settings::get().attn_scalar {
+            let an = AttnN {
+                ksplit: ksplit as i32,
+                ..an
+            };
             let (zsplit, smem) = mma_attn(hd);
             let cfg = LaunchConfig {
                 grid_dim: (
                     c.n_head_kv as u32,
                     (n as u32).div_ceil((64 / gqa) as u32),
-                    zsplit,
+                    zsplit * ksplit as u32,
                 ),
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: smem,
             };
-            launch!(self, &p.k.f[if alt { "attn_m2" } else { "attn_m" }], cfg, "attn"; &an)?;
+            launch!(self, &k.f[if alt { "attn_m2" } else { "attn_m" }], cfg, "attn"; &an)?;
+            if ksplit > 1 {
+                let cfg = lc(((n * c.n_head) as u32, 1, 1), 128);
+                launch!(self, &k.f[if alt { "attn_mm2" } else { "attn_mm" }], cfg, "attn"; &an)?;
+            }
         } else {
             let cfg = LaunchConfig {
                 grid_dim: (c.n_head_kv as u32, (n as u32).div_ceil(TQ), 1),
                 block_dim: (256, 1, 1),
-                shared_mem_bytes: p.k.attn_smem,
+                shared_mem_bytes: k.attn_smem,
             };
-            launch!(self, &p.k.f[if alt { "attn_n2" } else { "attn_n" }], cfg, "attn"; &an)?;
+            launch!(self, &k.f[if alt { "attn_n2" } else { "attn_n" }], cfg, "attn"; &an)?;
         }
-        self.prep_plain(p, self.p(&p.y32), qd, n)?;
-        self.gemm(p, wo, n, Out::F32(self.p(&p.obuf)), e)?;
         Ok(())
     }
 }
