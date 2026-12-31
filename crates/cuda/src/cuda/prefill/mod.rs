@@ -150,9 +150,9 @@ pub(super) struct Prefill {
     xh: CudaSlice<u16>,
     /// f32 GEMM inputs produced between matmuls (conv / attention / GDN outputs)
     y32: CudaSlice<f32>,
-    // Decision (code): dequant + cuBLAS fp16 by default; w4.cu (in-register dequant, more accurate) only
-    // when VRAM forces small chunks: 203 vs 161 ms on LFM3 at full size. Int8 MMQ lost 3 times (last:
-    // 0-5% faster, failed Gemma 4's CPU check at per-256 activation scales). notes/techdebt.md 2026-12-31.
+    // Decision (code): K-quants go through w4.cu (see plan_prefill). Int8 MMQ lost 4 times: per-32
+    // activation scales make it issue-bound at fp16-mma speed, per-256 failed Gemma 4's CPU check.
+    // notes/techdebt.md 2026-12-31 and 2027-01-01.
     x: [CudaSlice<f32>; 2],
     fbuf: CudaSlice<f32>,
     obuf: CudaSlice<f32>,
@@ -170,6 +170,8 @@ pub(super) struct Prefill {
     gqk: CudaSlice<f32>,
     ggb: CudaSlice<f32>,
     tok: CudaSlice<i32>,
+    /// position of the head token, for the KV-shared layers' single row (see prefill_chunk)
+    pos1: CudaSlice<i32>,
 }
 
 impl Prefill {
@@ -198,6 +200,7 @@ impl Prefill {
             + b(&self.gqk)
             + b(&self.ggb)
             + b(&self.tok)
+            + b(&self.pos1)
     }
 }
 
@@ -265,9 +268,10 @@ impl CudaModel {
                     )?
                 };
             }
-            let cur = self.prefill_chunk(&p, n)?;
-            if head && i + n == toks.len() {
-                self.chunk_head(&p, n, cur)?;
+            let last = head && i + n == toks.len();
+            let (cur, rows) = self.prefill_chunk(&p, n, last.then_some(pos0 + i + n - 1))?;
+            if last {
+                self.chunk_head(&p, rows, n, cur)?;
             }
             if fresh && i == 0 && crate::settings::get().verbose {
                 self.stream.synchronize()?;

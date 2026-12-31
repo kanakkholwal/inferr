@@ -230,6 +230,7 @@ impl CudaModel {
                 gqk: z((np * 2 * c.gdn_kheads * c.gdn_state).max(1))?,
                 ggb: z((np * 2 * c.gdn_vheads).max(1))?,
                 tok: st.alloc_zeros::<i32>(np)?,
+                pos1: st.alloc_zeros::<i32>(1)?,
                 np,
             };
             *self.pf.borrow_mut() = Some(p);

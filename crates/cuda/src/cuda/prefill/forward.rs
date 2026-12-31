@@ -3,12 +3,19 @@ use super::*;
 
 impl CudaModel {
     /// One chunk of n <= np tokens at device pos; leaves KV / rings / GDN state advanced (committed).
-    /// Runs every layer over the chunk; returns the residual buffer index holding the final rows.
-    pub(in crate::cuda) fn prefill_chunk(&self, p: &Prefill, n: usize) -> Result<usize> {
+    /// `head`: position of the last token when its logits follow. Returns (residual buffer index
+    /// holding the final rows, row count: n, or 1 when KV-shared layers ran on the head token only).
+    pub(in crate::cuda) fn prefill_chunk(
+        &self,
+        p: &Prefill,
+        n: usize,
+        head: Option<usize>,
+    ) -> Result<(usize, usize)> {
         let c = &self.cfg;
         let e = c.n_embd;
         let eps = c.eps;
-        let pos = self.ctl_p(CTL_POS);
+        let mut pos = self.ctl_p(CTL_POS);
+        let mut n = n;
         let proj = self.p(&p.proj);
         let mut cur = 0usize;
         {
@@ -45,6 +52,26 @@ impl CudaModel {
         };
         for (il, l) in self.layers.iter().enumerate() {
             let (pf, ppw, psc) = pending(il);
+            // Decision (code): KV-shared layers (Gemma 4's last 18) write no cache, so only the head
+            // token's row matters there, as in llama.cpp's gemma4 graph. Gemma 4 1012 tok: 545 -> 341 ms.
+            if il == c.n_kv_layers && il > 0 {
+                let Some(hp) = head else { break };
+                if n > 1 {
+                    self.keep_last_row(self.p(&p.x[cur]), e, n)?;
+                    self.keep_last_row(pf, e, n)?;
+                    if self.pl_proj.is_some() {
+                        self.keep_last_row(self.p(&p.inp_pl), c.n_layer * npl, n)?;
+                    }
+                }
+                unsafe {
+                    cudarc::driver::result::memcpy_htod_async(
+                        self.p(&p.pos1),
+                        &[hp as i32],
+                        self.stream.cu_stream(),
+                    )?
+                };
+                (n, pos) = (1, self.p(&p.pos1));
+            }
             let pro = Pro {
                 mode: 1,
                 xres: self.p(&p.x[cur]),
@@ -69,15 +96,36 @@ impl CudaModel {
         let (cm, zero) = (self.ctl_p(CTL_COMMIT), 0i32);
         let cfg = lc((1, 1, 1), 1);
         launch!(self, &p.k.f["set_int"], cfg, "commit0"; &cm, &zero)?;
-        Ok(cur)
+        Ok((cur, n))
+    }
+
+    /// Copies row n-1 of a [n][w] f32 buffer to row 0.
+    fn keep_last_row(&self, buf: u64, w: usize, n: usize) -> Result<()> {
+        let b = (w * 4) as u64;
+        unsafe {
+            cudarc::driver::result::memcpy_dtod_async(
+                buf,
+                buf + (n as u64 - 1) * b,
+                b as usize,
+                self.stream.cu_stream(),
+            )?
+        };
+        Ok(())
     }
 
     /// Logits of the chunk's last token and the first generated token, from the final residual rows.
     /// Decision (code): replaces running the prompt's last NT_MAX tokens through the decode graphs,
     /// a whole weight pass for 16 tokens (Qwen3.5 ~45 ms of a 550 ms prompt).
-    pub(in crate::cuda) fn chunk_head(&self, p: &Prefill, n: usize, cur: usize) -> Result<()> {
+    /// `rows`: final residual rows (the head token is the last); `n`: tokens the chunk advanced.
+    pub(in crate::cuda) fn chunk_head(
+        &self,
+        p: &Prefill,
+        rows: usize,
+        n: usize,
+        cur: usize,
+    ) -> Result<()> {
         let c = &self.cfg;
-        let off = ((n - 1) * c.n_embd * 4) as u64;
+        let off = ((rows - 1) * c.n_embd * 4) as u64;
         let (tail, post, scale) = self.layers.last().unwrap().tail();
         let f = match tail {
             Tail::Ple => self.p(&p.pe2buf),
