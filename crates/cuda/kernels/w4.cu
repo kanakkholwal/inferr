@@ -37,9 +37,9 @@ __device__ __forceinline__ void unpack4(u32 w, int sh, u32 mask, u32 bias, u32& 
 // prompts enough blocks. BN = 8 * NT tokens. ST = cp.async stages of k 128 (half a superblock).
 template <int DT, int BM, int NT, int ST_> struct W4Cfg {
     static constexpr int ST = ST_, BN = NT * 8;
-    static constexpr int WS = DT == DT_Q4K ? 80 : 112;   // weight smem row bytes per stage
+    static constexpr int WS = DT == DT_Q4K ? 64 : 96;   // weight smem row bytes per stage (quants only)
     static constexpr int SB = BM * WS + BN * WK_AS * 2;
-    static constexpr int TB = DT == DT_Q6K ? BM * 8 * 2 : BM * 4 * 4;   // decoded scales
+    static constexpr int TB = 2 * BM * 16;   // decoded scales, 16 B per row-half, double-buffered
     static constexpr int SMEM = ST * SB + TB;
 };
 
@@ -61,24 +61,24 @@ __device__ void w4_body(const W4P& p) {
 
     // per-thread load slots, fixed for the whole K loop: 16-byte chunk c of rows rb + 64*it, and
     // activation chunk ca of tokens tb + 32*it (recomputing these per stage dominated the SASS)
-    constexpr int WIT = BM * 8 / WK_NTH, AIT = (BN * 16 + WK_NTH - 1) / WK_NTH, BS = DT == DT_Q4K ? 144 : DT == DT_Q5K ? 176 : 192;
-    const int c = threadIdx.x & 7, rb = threadIdx.x >> 3;
-    const bool wact = DT == DT_Q4K ? c < 5 : c < 7;
-    // chunk source: base + kb * stride + hf * hstep
-    int coff, stride = BS, hstep;
-    const unsigned char* plane = p.m.q;
-    if (DT == DT_Q4K) { coff = c == 0 ? 0 : 16 + (c - 1) * 16; hstep = c == 0 ? 0 : 64; }
-    else if (DT == DT_Q5K) { coff = c < 3 ? c * 16 : 48 + (c - 3) * 16; hstep = c < 3 ? 0 : 64; }
+    // CS chunk slots per row: Q4K's 4 quant chunks fill them, Q5K/Q6K use 6 of 8
+    constexpr int CS = DT == DT_Q4K ? 4 : 8, RPI = WK_NTH / CS, WIT = BM / RPI;
+    constexpr int AIT = (BN * 16 + WK_NTH - 1) / WK_NTH, BS = DT == DT_Q4K ? 144 : DT == DT_Q5K ? 176 : 192;
+    const int c = threadIdx.x % CS, rb = threadIdx.x / CS;
+    const bool wact = DT == DT_Q4K || c < 6;
+    // chunk source: base + kb * BS + hf * hstep
+    int coff, hstep;
+    if (DT == DT_Q4K) { coff = 16 + c * 16; hstep = 64; }
+    else if (DT == DT_Q5K) { coff = c < 2 ? 16 + c * 16 : 48 + (c - 2) * 16; hstep = c < 2 ? 0 : 64; }
     else if (c < 4) { coff = c * 16; hstep = 64; }
-    else if (c < 6) { coff = 128 + (c - 4) * 16; hstep = 32; }
-    else { coff = 0; hstep = 8; stride = 16; plane = p.m.sc; }
+    else { coff = 128 + (c - 4) * 16; hstep = 32; }
     const unsigned char* wsrc[WIT];
     bool wok[WIT];
 #pragma unroll
     for (int it = 0; it < WIT; it++) {
-        const int row = r0 + rb + (WK_NTH / 8) * it;
+        const int row = r0 + rb + RPI * it;
         wok[it] = wact && row < p.m.rows;
-        wsrc[it] = plane + (size_t)(row < p.m.rows ? row : 0) * nb * stride + coff;
+        wsrc[it] = p.m.q + (size_t)(row < p.m.rows ? row : 0) * nb * BS + coff;
     }
     const int ca = threadIdx.x & 15, tb = threadIdx.x >> 4;
     const u16* asrc[AIT];
@@ -91,14 +91,10 @@ __device__ void w4_body(const W4P& p) {
     }
     auto load = [&](int s, int b) {
         unsigned char* st = sw4 + b * C::SB;
-        const int off = (s >> 1) * stride + (s & 1) * hstep;
+        const int off = (s >> 1) * BS + (s & 1) * hstep;
         if (wact) {
 #pragma unroll
-            for (int it = 0; it < WIT; it++) {
-                unsigned char* d = st + (rb + (WK_NTH / 8) * it) * C::WS + c * 16;
-                if (DT == DT_Q6K && c == 6) cp_async8(d, wsrc[it] + off, wok[it]);
-                else cp_async16(d, wsrc[it] + off, wok[it]);
-            }
+            for (int it = 0; it < WIT; it++) cp_async16(st + (rb + RPI * it) * C::WS + c * 16, wsrc[it] + off, wok[it]);
         }
         unsigned char* a = st + BM * C::WS;
 #pragma unroll
@@ -108,6 +104,46 @@ __device__ void w4_body(const W4P& p) {
     };
 
     unsigned char* tab = sw4 + C::ST * C::SB;
+    // Scales stay off the barrier path: a lane decodes 16 B of one row-half (4 Q4K/Q5K (d*sc, -dmin*m)
+    // or 8 Q6K d*sc) a stage ahead, from a header fetched to registers a superblock ahead. Products
+    // are exact before one fp16 rounding, as before.
+    constexpr int RPW = BM / 8, LPR = 32 / RPW, EW = 4 / LPR;
+    const int hrow = wr + lane % RPW, hpart = lane / RPW, grow = r0 + hrow;
+    const bool hok = grow < p.m.rows;
+    const unsigned char* hsrc = DT == DT_Q6K ? p.m.sc + (size_t)(hok ? grow : 0) * nb * 16 : p.m.q + (size_t)(hok ? grow : 0) * nb * BS;
+    const u16* dsrc = p.m.d + (size_t)(hok ? grow : 0) * nb;
+    auto hdr = [&](int kb, uint4& h, u32& d) {
+        h = make_uint4(0u, 0u, 0u, 0u);
+        d = 0u;
+        if (hok) {
+            h = __ldg((const uint4*)(hsrc + (size_t)kb * (DT == DT_Q6K ? 16 : BS)));
+            if (DT == DT_Q6K) d = __ldg(dsrc + kb);
+        }
+    };
+    auto decode = [&](int t, const uint4& h, u32 d) {
+        u32* dst = (u32*)(tab + (t & 1) * BM * 16 + hrow * 16) + hpart * EW;
+        if (DT == DT_Q6K) {
+            // int8 -> exact fp16: (0x6400 | (s ^ 0x80)) - 1152
+            const u32 d2 = d | (d << 16), w0 = (t & 1) ? h.z : h.x, w1 = (t & 1) ? h.w : h.y;
+            const u32 v[4] = {__byte_perm(w0, 0, 0x4140), __byte_perm(w0, 0, 0x4342), __byte_perm(w1, 0, 0x4140), __byte_perm(w1, 0, 0x4342)};
+#pragma unroll
+            for (int e = 0; e < EW; e++) dst[e] = hmul2(hsub2(v[hpart * EW + e] ^ 0x64806480u, 0x64806480u), d2);
+        } else {
+            // q4k_sm on bytes: sc[0..11] = h.y, h.z, h.w; half 1 rebuilds 6-bit values from split fields
+            const u32 S = (t & 1) ? (h.w & 0x0F0F0F0Fu) | ((h.y >> 2) & 0x30303030u) : h.y & 0x3F3F3F3Fu;
+            const u32 M = (t & 1) ? ((h.w >> 4) & 0x0F0F0F0Fu) | ((h.z >> 2) & 0x30303030u) : h.z & 0x3F3F3F3Fu;
+            const u32 dm = h.x ^ 0x80000000u;   // (d, -dmin)
+#pragma unroll
+            for (int e = 0; e < EW; e++) {
+                const int jl = hpart * EW + e;
+                dst[e] = hmul2(hsub2((__byte_perm(S, M, 0x0400 + jl * 0x0101) & 0x00FF00FFu) | 0x64006400u, 0x64006400u), dm);
+            }
+        }
+    };
+    uint4 hc, hn = make_uint4(0u, 0u, 0u, 0u);
+    u32 dc, dn = 0u;
+    hdr(0, hc, dc);
+    decode(0, hc, dc);
     float f[MT][NT][4];
 #pragma unroll
     for (int i = 0; i < MT; i++)
@@ -125,30 +161,22 @@ __device__ void w4_body(const W4P& p) {
         const int b = s % C::ST;
         cp_async_wait<C::ST - 2>();
         __syncthreads();
-        if (s + C::ST - 1 < ns) load(s + C::ST - 1, (s + C::ST - 1) % C::ST);
-        cp_async_commit();
+        // next-stage loads go mid-stage, between mma bursts, so their issue and lg throttling overlap
+        // tensor work instead of stalling every warp right after the barrier
+        if (!(s & 1) && (s >> 1) + 1 < nb) hdr((s >> 1) + 1, hn, dn);
+        auto issue = [&]() {
+            if (s + C::ST - 1 < ns) load(s + C::ST - 1, (s + C::ST - 1) % C::ST);
+            cp_async_commit();
+            if (s + 1 < ns) {
+                if (s & 1) { hc = hn; dc = dn; }
+                decode(s + 1, hc, dc);
+            }
+        };
         const unsigned char* st = sw4 + b * C::SB;
         const u16* a = (const u16*)(st + BM * C::WS);
-        const int kb = s >> 1, hf = s & 1;
-        // each warp decodes the scales of its own 32 rows: a warp sync instead of a block barrier
-        if (DT == DT_Q6K) {
-#pragma unroll
-            for (int k = 0; k < BM / 32; k++) {
-                const int i = wr * 8 + lane + 32 * k, r = i >> 3, j = i & 7, row = r0 + r;
-                const float d = row < p.m.rows ? h2f(__ldg(p.m.d + (size_t)row * nb + kb)) : 0.f;
-                ((u16*)tab)[i] = f2h(d * (float)(signed char)st[r * C::WS + 96 + j]);
-            }
-        } else {
-#pragma unroll
-            for (int k = 0; k < BM / 64; k++) {
-                const int i = wr * 4 + lane + 32 * k, r = i >> 2, j = hf * 4 + (i & 3);
-                const unsigned char* h = st + r * C::WS;
-                int sc, mn;
-                q4k_sm(h + 4, j, sc, mn);
-                ((u32*)tab)[i] = (u32)f2h(h2f(*(const u16*)h) * sc) | ((u32)f2h(-h2f(*(const u16*)(h + 2)) * mn) << 16);
-            }
-        }
-        __syncwarp();
+        const int hf = s & 1;
+        // this stage's scales, written by this warp's lanes last stage (the barrier syncs them)
+        const unsigned char* sct = tab + hf * BM * 16;
         u32 c[MT][NT][2];
 #pragma unroll
         for (int i = 0; i < MT; i++)
@@ -161,6 +189,7 @@ __device__ void w4_body(const W4P& p) {
             for (int qq = 0; qq < 2; qq++)
 #pragma unroll
                 for (int kt = 0; kt < 2; kt++) {
+                    if (qq == 0 && kt == 1) issue();
                     u32 ql[MT][2], qh[MT][2];
 #pragma unroll
                     for (int mt = 0; mt < MT; mt++)
@@ -179,7 +208,7 @@ __device__ void w4_body(const W4P& p) {
 #pragma unroll
                             for (int h = 0; h < 2; h++) {
                                 const u32 u = ((ql[mt][h] >> (4 * hi)) & 0x0F0F0F0Fu) | (((qh[mt][h] >> (2 * quad)) & 0x03030303u) << 4);
-                                const u16 sc = ((const u16*)tab)[(wr + mt * 16 + g + h * 8) * 8 + quad * 2 + kt];
+                                const u16 sc = ((const u16*)sct)[(wr + mt * 16 + g + h * 8) * 8 + quad * 2 + kt];
                                 const u32 s2 = sc | ((u32)sc << 16);
                                 u32 p0, p1;
                                 unpack4(u, 0, 0x003F003Fu, bias, p0, p1);
@@ -195,11 +224,12 @@ __device__ void w4_body(const W4P& p) {
                     }
                 }
         } else {
-            const int qs0 = DT == DT_Q4K ? 16 : 48;
+            const int qs0 = DT == DT_Q4K ? 0 : 32;
 #pragma unroll
             for (int gp = 0; gp < 2; gp++)
 #pragma unroll
                 for (int kt = 0; kt < 2; kt++) {
+                    if (gp == 0 && kt == 1) issue();
                     // qs byte gp*32 + l: low nibble = sub-block 2gp, high = 2gp+1 (local to this half)
                     u32 w[MT][2], hb[MT][2];
 #pragma unroll
@@ -208,7 +238,7 @@ __device__ void w4_body(const W4P& p) {
                         for (int h = 0; h < 2; h++) {
                             const unsigned char* row = st + (wr + mt * 16 + g + h * 8) * C::WS;
                             w[mt][h] = *(const u32*)(row + qs0 + gp * 32 + kt * 16 + tq * 4);
-                            hb[mt][h] = DT == DT_Q5K ? *(const u32*)(row + 16 + kt * 16 + tq * 4) : 0u;
+                            hb[mt][h] = DT == DT_Q5K ? *(const u32*)(row + kt * 16 + tq * 4) : 0u;
                         }
 #pragma unroll
                     for (int sub = 0; sub < 2; sub++) {
@@ -218,7 +248,7 @@ __device__ void w4_body(const W4P& p) {
                         for (int mt = 0; mt < MT; mt++)
 #pragma unroll
                             for (int h = 0; h < 2; h++) {
-                                const u32 sm = ((const u32*)tab)[(wr + mt * 16 + g + h * 8) * 4 + jl];
+                                const u32 sm = ((const u32*)sct)[(wr + mt * 16 + g + h * 8) * 4 + jl];
                                 const u32 s2 = __byte_perm(sm, 0, 0x1010), m2 = __byte_perm(sm, 0, 0x3232);
                                 u32 v = (w[mt][h] >> (4 * sub)) & 0x0F0F0F0Fu;
                                 if (DT == DT_Q5K) v |= ((hb[mt][h] >> (hf * 4 + jl)) & 0x01010101u) << 4;
@@ -246,18 +276,46 @@ __device__ void w4_body(const W4P& p) {
                 f[mt][nt][3] += h2f(c[mt][nt][1] >> 16);
             }
     }
+    // Epilogue through a smem [token][row] tile, then 16-byte row-contiguous stores: 64 scalar stores
+    // per thread throttled the LSU while nothing else ran on the SM (one block per SM).
+    constexpr int TS = BM + 4;   // floats per token row; +4 puts the tq token pairs on distinct banks
+    static_assert(BN * TS * 4 <= C::SMEM, "w4 epilogue tile exceeds smem");
+    cp_async_wait<0>();
+    __syncthreads();
+    float* tile = (float*)sw4;
 #pragma unroll
     for (int mt = 0; mt < MT; mt++)
 #pragma unroll
         for (int nt = 0; nt < NT; nt++)
 #pragma unroll
-            for (int e = 0; e < 4; e++) {
-                const int row = r0 + wr + mt * 16 + g + (e >> 1) * 8, tok = n0 + wn + nt * 8 + tq * 2 + (e & 1);
-                if (row >= p.m.rows || tok >= p.n) continue;
-                const size_t o = (size_t)tok * p.ldc + row;
-                if (p.f16) ((u16*)p.out)[o] = f2h(f[mt][nt][e]);
-                else ((float*)p.out)[o] = f[mt][nt][e];
+            for (int e = 0; e < 4; e++) tile[(wn + nt * 8 + tq * 2 + (e & 1)) * TS + wr + mt * 16 + g + (e >> 1) * 8] = f[mt][nt][e];
+    __syncthreads();
+    const bool vec = (p.ldc & (p.f16 ? 7 : 3)) == 0 && ((size_t)p.out & 15) == 0;
+    if (p.f16) {
+        for (int q = threadIdx.x; q < BN * BM / 8; q += WK_NTH) {
+            const int t = q / (BM / 8), r = q % (BM / 8) * 8, tok = n0 + t, row = r0 + r;
+            if (tok >= p.n) continue;
+            const float* v = tile + t * TS + r;
+            u16* o = (u16*)p.out + (size_t)tok * p.ldc + row;
+            if (vec && row + 8 <= p.m.rows) {
+                const float4 a = *(const float4*)v, b = *(const float4*)(v + 4);
+                *(uint4*)o = make_uint4(f2h(a.x) | (u32)f2h(a.y) << 16, f2h(a.z) | (u32)f2h(a.w) << 16,
+                                        f2h(b.x) | (u32)f2h(b.y) << 16, f2h(b.z) | (u32)f2h(b.w) << 16);
+            } else {
+                for (int i = 0; i < 8 && row + i < p.m.rows; i++) o[i] = f2h(v[i]);
             }
+        }
+    } else {
+        for (int q = threadIdx.x; q < BN * BM / 4; q += WK_NTH) {
+            const int t = q / (BM / 4), r = q % (BM / 4) * 4, tok = n0 + t, row = r0 + r;
+            if (tok >= p.n) continue;
+            const float* v = tile + t * TS + r;
+            float* o = (float*)p.out + (size_t)tok * p.ldc + row;
+            if (vec && row + 4 <= p.m.rows) *(float4*)o = *(const float4*)v;
+            else
+                for (int i = 0; i < 4 && row + i < p.m.rows; i++) o[i] = v[i];
+        }
+    }
 }
 
 #define W4_ENTRY(dt, name, bm, nt, st)     extern "C" __global__ void __launch_bounds__(WK_NTH) w4_##name##_##bm##_##nt##_##st(W4P p) { w4_body<dt, bm, nt, st>(p); }

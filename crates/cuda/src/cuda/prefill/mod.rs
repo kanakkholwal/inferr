@@ -13,11 +13,6 @@ const NP_MAX: usize = 2048;
 /// 1.5x slower (smaller M per call), so it only kicks in for bigger models.
 const SCRATCH_MAX: usize = 32 << 20;
 const KC: usize = 32;
-/// Scratch-plan chunk size under which plan_prefill switches K-quant GEMMs to w4.cu (Gemma 4, 1011
-/// tokens: w4 1228 vs 912 tok/s at 128-token chunks, 1343 vs 1295 at 256, even at 384).
-const W4_BELOW: usize = 384;
-/// Prompts shorter than this use w4.cu even when the scratch fits (see bulk()).
-const W4_SHORT: usize = 448;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -129,8 +124,8 @@ pub(super) const W4_VARIANTS: &[(&str, i32, usize, usize, usize)] = &[
 /// Dynamic smem of a w4_* GEMM; mirrors W4Cfg in w4.cu (stages of bm rows x k 128 plus 8 * nt
 /// fp16 activation rows, and the decoded scales).
 fn w4_smem(dtype: i32, bm: usize, nt: usize, st: usize) -> u32 {
-    let ws = if dtype == DT_Q4K { 80 } else { 112 };
-    (st * (bm * ws + nt * 8 * 144 * 2) + bm * 16) as u32
+    let ws = if dtype == DT_Q4K { 64 } else { 96 };
+    (st * (bm * ws + nt * 8 * 144 * 2) + bm * 32) as u32
 }
 
 /// Large-chunk prefill buffers; shares KV caches, conv rings and GDN state with the decode path.
@@ -243,12 +238,6 @@ impl CudaModel {
         let fresh = self.pf.borrow().is_none();
         let free0 = self.ctx.mem_get_info().map(|m| m.0).unwrap_or(0);
         let size = chunk_size(toks.len(), self.np.get().min(self.swa_room()));
-        // Decision (code): w4.cu unless the prompt is long and fits one chunk. The dequant pass is a fixed
-        // cost per chunk (LFM3 22 ms, Gemma 4 60 ms); cuBLAS only wins once one pass covers 448+
-        // tokens (LFM3 933 tok: 4865 vs 4478 tok/s; 301 tok: 3185 vs 4118). Depends on the length only.
-        let one_chunk_long = toks.len() >= W4_SHORT && toks.len() <= self.np.get();
-        self.w4_run
-            .set(self.w4.get() || (!one_chunk_long && !crate::settings::get().no_w4));
         let p = self.prefill_ctx(size)?;
         let mut i = 0;
         while i < toks.len() {

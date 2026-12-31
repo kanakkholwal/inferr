@@ -116,7 +116,6 @@ impl CudaModel {
             gemm: Cell::new(!crate::settings::get().no_gemm),
             np: Cell::new(0),
             w4: Cell::new(false),
-            w4_run: Cell::new(false),
             pf: RefCell::new(None),
             pfk: RefCell::new(None),
             cfg,

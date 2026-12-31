@@ -11,22 +11,13 @@ impl CudaModel {
         // Decision (code): size for what is free now, even if the buffers must then be released and
         // reallocated per prompt. Reserving the release threshold too cut Gemma 4 below the GEMM
         // path (prefill 1400 -> 230 tok/s) and shrank Qwen3.5's chunks (393 tokens: 452 -> 1093 ms).
-        let plan = |w4: bool| {
-            let (per_tok, wmax) = self.prefill_need(w4);
-            let free = free0.saturating_sub(2 * wmax.min(SCRATCH_MAX));
-            (chunk_tokens(free, per_tok), per_tok, free)
-        };
-        let (mut np, mut per_tok, mut free) = plan(false);
-        // Decision (code): below W4_BELOW-token chunks the per-chunk dequant (Gemma 4 ~60 ms) costs more
-        // than w4.cu's slower GEMM (~1.5x cuBLAS); below 64 the old fallback was 32-token graphs
-        // (Gemma 4: 366 tok/s vs w4 1228 at 128-token chunks).
-        let mut w4 = s.force_w4;
-        if w4 || (!s.no_w4 && np < W4_BELOW) {
-            let (np_w, pt, fr) = plan(true);
-            if s.force_w4 || (np_w >= 64 && np_w > np) {
-                (np, per_tok, free, w4) = (np_w, pt, fr, true);
-            }
-        }
+        // Decision (code): K-quant GEMMs always use w4.cu (no fp16 scratch). It beats dequant + cuBLAS
+        // at every length since 2027-01-01 (933-1011 tok: LFM3 5101 vs 4883, Qwen3.5 1942 vs 1837,
+        // Gemma 4 1824 vs 1724 tok/s). INFERR_NO_W4 keeps the cuBLAS path for checks.
+        let w4 = !s.no_w4;
+        let (per_tok, wmax) = self.prefill_need(w4);
+        let free = free0.saturating_sub(2 * wmax.min(SCRATCH_MAX));
+        let mut np = chunk_tokens(free, per_tok);
         self.w4.set(w4);
         if let Some(c) = s.prefill_chunk {
             np = c;

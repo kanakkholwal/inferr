@@ -20,7 +20,7 @@ impl CudaModel {
         out: Out,
         ldc: usize,
     ) -> Result<()> {
-        if self.w4_run.get() && matches!(w.mat.dtype, DT_Q4K | DT_Q5K | DT_Q6K) {
+        if self.w4.get() && matches!(w.mat.dtype, DT_Q4K | DT_Q5K | DT_Q6K) {
             match out {
                 Out::F32(x) => return self.gemm_w4(p, w, n, x, false, ldc),
                 Out::F16(x) => return self.gemm_w4(p, w, n, x, true, ldc),
