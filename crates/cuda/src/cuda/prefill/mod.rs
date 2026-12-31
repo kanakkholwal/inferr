@@ -104,12 +104,33 @@ struct W4P {
 }
 unsafe impl DeviceRepr for W4P {}
 
-/// Dynamic smem of the w4_* GEMMs for `bm` weight rows per block; mirrors W4Cfg in w4.cu (2 or 3
-/// stages of bm rows x k 128 plus 64 fp16 activation rows, and the decoded scales).
-fn w4_smem(dtype: i32, bm: usize) -> u32 {
+/// w4.cu entry points: (name, dtype, weight rows per block, 8-token n-tiles, cp.async stages).
+pub(super) const W4_VARIANTS: &[(&str, i32, usize, usize, usize)] = &[
+    ("w4_q4k_256_8_2", DT_Q4K, 256, 8, 2),
+    ("w4_q5k_256_8_2", DT_Q5K, 256, 8, 2),
+    ("w4_q6k_256_8_2", DT_Q6K, 256, 8, 2),
+    ("w4_q4k_128_8_3", DT_Q4K, 128, 8, 3),
+    ("w4_q5k_128_8_3", DT_Q5K, 128, 8, 3),
+    ("w4_q6k_128_8_3", DT_Q6K, 128, 8, 3),
+    ("w4_q4k_256_6_2", DT_Q4K, 256, 6, 2),
+    ("w4_q5k_256_6_2", DT_Q5K, 256, 6, 2),
+    ("w4_q6k_256_6_2", DT_Q6K, 256, 6, 2),
+    ("w4_q4k_128_6_3", DT_Q4K, 128, 6, 3),
+    ("w4_q5k_128_6_3", DT_Q5K, 128, 6, 3),
+    ("w4_q6k_128_6_3", DT_Q6K, 128, 6, 3),
+    ("w4_q4k_128_5_3", DT_Q4K, 128, 5, 3),
+    ("w4_q5k_128_5_3", DT_Q5K, 128, 5, 3),
+    ("w4_q6k_128_5_3", DT_Q6K, 128, 5, 3),
+    ("w4_q4k_128_4_2", DT_Q4K, 128, 4, 2),
+    ("w4_q5k_128_4_2", DT_Q5K, 128, 4, 2),
+    ("w4_q6k_128_4_2", DT_Q6K, 128, 4, 2),
+];
+
+/// Dynamic smem of a w4_* GEMM; mirrors W4Cfg in w4.cu (stages of bm rows x k 128 plus 8 * nt
+/// fp16 activation rows, and the decoded scales).
+fn w4_smem(dtype: i32, bm: usize, nt: usize, st: usize) -> u32 {
     let ws = if dtype == DT_Q4K { 80 } else { 112 };
-    let stages = if bm == 256 { 2 } else { 3 };
-    (stages * (bm * ws + 64 * 144 * 2) + bm * 16) as u32
+    (st * (bm * ws + nt * 8 * 144 * 2) + bm * 16) as u32
 }
 
 /// Large-chunk prefill buffers; shares KV caches, conv rings and GDN state with the decode path.

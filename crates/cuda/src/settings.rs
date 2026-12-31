@@ -28,6 +28,8 @@ pub struct Settings {
     pub no_w4: bool,
     /// INFERR_FORCE_W4: always use w4.cu for K-quant prefill GEMMs (testing).
     pub force_w4: bool,
+    /// INFERR_W4V=bm,nt,st: one w4.cu tile shape for every GEMM (tuning; must be in W4_VARIANTS).
+    pub w4_variant: Option<(usize, usize, usize)>,
     /// INFERR_CACHE_MB: prompt-cache budget in host RAM.
     pub cache_mb: usize,
 }
@@ -56,6 +58,10 @@ pub fn get() -> &'static Settings {
         spin: flag("INFERR_SPIN"),
         no_w4: flag("INFERR_NO_W4"),
         force_w4: flag("INFERR_FORCE_W4"),
+        w4_variant: std::env::var("INFERR_W4V").ok().and_then(|v| {
+            let v: Vec<usize> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+            (v.len() == 3).then(|| (v[0], v[1], v[2]))
+        }),
         cache_mb: num("INFERR_CACHE_MB").unwrap_or(256),
     })
 }

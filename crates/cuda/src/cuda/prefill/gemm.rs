@@ -131,22 +131,16 @@ impl CudaModel {
             f16: f16 as i32,
             n: n as i32,
         };
-        // 128-row tiles when 256-row ones would not fill two waves of blocks (short prompts)
         let rows = w.mat.rows as usize;
-        let small = n.div_ceil(64) * rows.div_ceil(256) < 2 * self.nsm as usize;
-        let bm = if small { 128 } else { 256 };
+        let (bm, nt, st) = w4_pick(n, rows, self.nsm as usize);
+        let &(f, ..) = W4_VARIANTS
+            .iter()
+            .find(|v| v.1 == w.mat.dtype && (v.2, v.3, v.4) == (bm, nt, st))
+            .with_context(|| format!("no w4 variant {bm},{nt},{st}"))?;
         let cfg = LaunchConfig {
-            grid_dim: ((n.div_ceil(64) * rows.div_ceil(bm)) as u32, 1, 1),
+            grid_dim: ((n.div_ceil(nt * 8) * rows.div_ceil(bm)) as u32, 1, 1),
             block_dim: (256, 1, 1),
-            shared_mem_bytes: w4_smem(w.mat.dtype, bm),
-        };
-        let f = match (w.mat.dtype, small) {
-            (DT_Q4K, false) => "w4_q4k",
-            (DT_Q5K, false) => "w4_q5k",
-            (_, false) => "w4_q6k",
-            (DT_Q4K, true) => "w4_q4k_s",
-            (DT_Q5K, true) => "w4_q5k_s",
-            (_, true) => "w4_q6k_s",
+            shared_mem_bytes: w4_smem(w.mat.dtype, bm, nt, st),
         };
         launch!(self, &p.k.f[f], cfg, "w4"; &wp)
     }
@@ -177,4 +171,27 @@ impl CudaModel {
             n,
         )
     }
+}
+
+/// (rows per block, 8-token n-tiles, stages) for an n-token w4 GEMM over `rows` weight rows.
+fn w4_pick(n: usize, rows: usize, nsm: usize) -> (usize, usize, usize) {
+    if let Some(v) = crate::settings::get().w4_variant {
+        return v;
+    }
+    // Block time ~ (nt + 4) * rows, 256-row blocks 10% cheaper per row (LFM3, 960 padded tokens:
+    // nt 8 188 ms, 6 204; 320: nt 8 64, 5 82), in waves of one block per SM. 138 tokens: 3 tiles
+    // of 48, not 3 of 64.
+    const CAND: [(usize, usize, usize); 6] = [
+        (256, 8, 2),
+        (128, 8, 3),
+        (256, 6, 2),
+        (128, 6, 3),
+        (128, 5, 3),
+        (128, 4, 2),
+    ];
+    let cost = |&(bm, nt, _): &(usize, usize, usize)| {
+        let waves = (n.div_ceil(nt * 8) * rows.div_ceil(bm)).div_ceil(nsm);
+        waves * (nt + 4) * if bm == 256 { 180 } else { 100 }
+    };
+    *CAND.iter().min_by_key(|c| cost(c)).unwrap()
 }

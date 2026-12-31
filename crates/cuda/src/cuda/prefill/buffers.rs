@@ -122,13 +122,10 @@ impl CudaModel {
             "h2f_strided",
             "gelu_mul_pl",
             "ple_build_n",
-            "w4_q4k",
-            "w4_q5k",
-            "w4_q6k",
-            "w4_q4k_s",
-            "w4_q5k_s",
-            "w4_q6k_s",
-        ] {
+        ]
+        .into_iter()
+        .chain(W4_VARIANTS.iter().map(|v| v.0))
+        {
             f.insert(n, module.load_function(n)?);
         }
         if two {
@@ -157,17 +154,10 @@ impl CudaModel {
                 )?;
             }
         }
-        for (k, dt, bm) in [
-            ("w4_q4k", DT_Q4K, 256),
-            ("w4_q5k", DT_Q5K, 256),
-            ("w4_q6k", DT_Q6K, 256),
-            ("w4_q4k_s", DT_Q4K, 128),
-            ("w4_q5k_s", DT_Q5K, 128),
-            ("w4_q6k_s", DT_Q6K, 128),
-        ] {
+        for &(k, dt, bm, nt, st) in W4_VARIANTS {
             f[k].set_attribute(
                 sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                w4_smem(dt, bm) as i32,
+                w4_smem(dt, bm, nt, st) as i32,
             )?;
         }
         let k = Rc::new(PrefillKern {

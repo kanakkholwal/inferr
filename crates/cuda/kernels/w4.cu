@@ -2,7 +2,6 @@
 // Same numerics class as dequant + cuBLAS fp16 (fp16 products and accumulation, folded into fp32 every
 // 128 k) without the fp16 weight scratch pass or the fp16 -> f32 output pass.
 
-#define WK_BN 64    // tokens per block
 #define WK_AS 144   // activation smem row stride in halves: 72 words puts the 4 rows of a 64-bit phase on distinct banks
 #define WK_NTH 256  // threads: 8 warps of 32 rows x 64 tokens (each dequantized A fragment feeds 8 mmas)
 
@@ -35,34 +34,34 @@ __device__ __forceinline__ void unpack4(u32 w, int sh, u32 mask, u32 bias, u32& 
 }
 
 // BM (weight rows per block) 256 halves activation bytes per FMA, the dominant traffic; 128 gives short
-// prompts enough blocks. ST = cp.async stages of k 128 (half a superblock): 3 do not fit at 256 rows.
-template <int DT, int BM> struct W4Cfg {
-    static constexpr int ST = BM == 256 ? 2 : 3;
+// prompts enough blocks. BN = 8 * NT tokens. ST = cp.async stages of k 128 (half a superblock).
+template <int DT, int BM, int NT, int ST_> struct W4Cfg {
+    static constexpr int ST = ST_, BN = NT * 8;
     static constexpr int WS = DT == DT_Q4K ? 80 : 112;   // weight smem row bytes per stage
-    static constexpr int SB = BM * WS + WK_BN * WK_AS * 2;
+    static constexpr int SB = BM * WS + BN * WK_AS * 2;
     static constexpr int TB = DT == DT_Q6K ? BM * 8 * 2 : BM * 4 * 4;   // decoded scales
     static constexpr int SMEM = ST * SB + TB;
 };
 
-// Block = BM rows x 64 tokens, 8 warps of BM/8 x 64. out[t][r] = sum_k W[r][k] * x[t][k].
+// Block = BM rows x BN tokens, 8 warps of BM/8 x BN. out[t][r] = sum_k W[r][k] * x[t][k].
 // A thread owns 4 consecutive k per 16-wide mma step (slots tq*2, tq*2+1, 8+tq*2, 9+tq*2); the
 // activation fragment uses the same order, so both come from contiguous 32/64-bit shared loads.
-template <int DT, int BM>
+template <int DT, int BM, int NT, int ST>
 __device__ void w4_body(const W4P& p) {
-    using C = W4Cfg<DT, BM>;
-    constexpr int MT = BM / 128, NT = 8;   // 16-row m-tiles and 8-token n-tiles per warp
+    using C = W4Cfg<DT, BM, NT, ST>;
+    constexpr int MT = BM / 128, BN = C::BN;   // 16-row m-tiles per warp
     extern __shared__ __align__(16) unsigned char sw4[];
     const int K = p.m.K, nb = K >> 8, ns = K >> 7;
-    const int tn = (p.n + WK_BN - 1) / WK_BN, tm = (p.m.rows + BM - 1) / BM;
+    const int tn = (p.n + BN - 1) / BN, tm = (p.m.rows + BM - 1) / BM;
     // groups of 8 row tiles: co-resident blocks share weight tiles and activations in L2
     const int grp = blockIdx.x / (8 * tn), gm = min(8, tm - grp * 8), loc = blockIdx.x - grp * 8 * tn;
-    const int r0 = (grp * 8 + loc % gm) * BM, n0 = (loc / gm) * WK_BN;
+    const int r0 = (grp * 8 + loc % gm) * BM, n0 = (loc / gm) * BN;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tq = lane & 3;
     const int wr = warp * (BM / 8), wn = 0;
 
     // per-thread load slots, fixed for the whole K loop: 16-byte chunk c of rows rb + 64*it, and
     // activation chunk ca of tokens tb + 32*it (recomputing these per stage dominated the SASS)
-    constexpr int WIT = BM * 8 / WK_NTH, AIT = WK_BN * 16 / WK_NTH, BS = DT == DT_Q4K ? 144 : DT == DT_Q5K ? 176 : 192;
+    constexpr int WIT = BM * 8 / WK_NTH, AIT = (BN * 16 + WK_NTH - 1) / WK_NTH, BS = DT == DT_Q4K ? 144 : DT == DT_Q5K ? 176 : 192;
     const int c = threadIdx.x & 7, rb = threadIdx.x >> 3;
     const bool wact = DT == DT_Q4K ? c < 5 : c < 7;
     // chunk source: base + kb * stride + hf * hstep
@@ -87,7 +86,7 @@ __device__ void w4_body(const W4P& p) {
 #pragma unroll
     for (int it = 0; it < AIT; it++) {
         const int tok = n0 + tb + (WK_NTH / 16) * it;
-        aok[it] = tok < p.n;
+        aok[it] = tok < p.n && tb + (WK_NTH / 16) * it < BN;
         asrc[it] = p.x + (size_t)(tok < p.n ? tok : 0) * K + ca * 8;
     }
     auto load = [&](int s, int b) {
@@ -104,7 +103,8 @@ __device__ void w4_body(const W4P& p) {
         unsigned char* a = st + BM * C::WS;
 #pragma unroll
         for (int it = 0; it < AIT; it++)
-            cp_async16(a + (tb + (WK_NTH / 16) * it) * WK_AS * 2 + ca * 16, asrc[it] + s * 128, aok[it]);
+            if (BN % 16 == 0 || tb + (WK_NTH / 16) * it < BN)
+                cp_async16(a + (tb + (WK_NTH / 16) * it) * WK_AS * 2 + ca * 16, asrc[it] + s * 128, aok[it]);
     };
 
     unsigned char* tab = sw4 + C::ST * C::SB;
@@ -260,10 +260,11 @@ __device__ void w4_body(const W4P& p) {
             }
 }
 
-#define W4_ENTRY(name, dt, bm)     extern "C" __global__ void __launch_bounds__(WK_NTH) name(W4P p) { w4_body<dt, bm>(p); }
-W4_ENTRY(w4_q4k, DT_Q4K, 256)
-W4_ENTRY(w4_q5k, DT_Q5K, 256)
-W4_ENTRY(w4_q6k, DT_Q6K, 256)
-W4_ENTRY(w4_q4k_s, DT_Q4K, 128)
-W4_ENTRY(w4_q5k_s, DT_Q5K, 128)
-W4_ENTRY(w4_q6k_s, DT_Q6K, 128)
+#define W4_ENTRY(dt, name, bm, nt, st)     extern "C" __global__ void __launch_bounds__(WK_NTH) w4_##name##_##bm##_##nt##_##st(W4P p) { w4_body<dt, bm, nt, st>(p); }
+#define W4_ALL(bm, nt, st) W4_ENTRY(DT_Q4K, q4k, bm, nt, st) W4_ENTRY(DT_Q5K, q5k, bm, nt, st) W4_ENTRY(DT_Q6K, q6k, bm, nt, st)
+W4_ALL(256, 8, 2)
+W4_ALL(128, 8, 3)
+W4_ALL(256, 6, 2)
+W4_ALL(128, 6, 3)
+W4_ALL(128, 5, 3)
+W4_ALL(128, 4, 2)
