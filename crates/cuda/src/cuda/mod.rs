@@ -463,6 +463,11 @@ pub struct CudaModel {
     gemm: Cell<bool>,
     /// prefill chunk tokens, fixed at load by plan_prefill
     np: Cell<usize>,
+    /// K-quant prefill GEMMs dequantize in registers (w4.cu) instead of through the fp16 scratch;
+    /// chosen by plan_prefill when VRAM is too tight for the scratch plus useful chunks
+    w4: Cell<bool>,
+    /// w4.cu for the prompt being prefilled: the plan's choice, or a short prompt (set per bulk call)
+    w4_run: Cell<bool>,
     pf: RefCell<Option<prefill::Prefill>>,
     pfk: RefCell<Option<Rc<prefill::PrefillKern>>>,
 }

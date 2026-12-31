@@ -24,6 +24,10 @@ pub struct Settings {
     /// INFERR_SPIN: spin-wait on GPU syncs (lowest latency, one CPU core at 100%) instead of
     /// blocking sync.
     pub spin: bool,
+    /// INFERR_NO_W4: never use w4.cu (tight VRAM then falls back to graph prefill).
+    pub no_w4: bool,
+    /// INFERR_FORCE_W4: always use w4.cu for K-quant prefill GEMMs (testing).
+    pub force_w4: bool,
     /// INFERR_CACHE_MB: prompt-cache budget in host RAM.
     pub cache_mb: usize,
 }
@@ -50,6 +54,8 @@ pub fn get() -> &'static Settings {
         attn_scalar: flag("INFERR_ATTN_SCALAR"),
         gemm_f32: flag("INFERR_GEMM_F32"),
         spin: flag("INFERR_SPIN"),
+        no_w4: flag("INFERR_NO_W4"),
+        force_w4: flag("INFERR_FORCE_W4"),
         cache_mb: num("INFERR_CACHE_MB").unwrap_or(256),
     })
 }

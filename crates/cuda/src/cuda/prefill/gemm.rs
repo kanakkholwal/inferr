@@ -20,6 +20,13 @@ impl CudaModel {
         out: Out,
         ldc: usize,
     ) -> Result<()> {
+        if self.w4_run.get() && matches!(w.mat.dtype, DT_Q4K | DT_Q5K | DT_Q6K) {
+            match out {
+                Out::F32(x) => return self.gemm_w4(p, w, n, x, false, ldc),
+                Out::F16(x) => return self.gemm_w4(p, w, n, x, true, ldc),
+                Out::F32Exact(_) => {}
+            }
+        }
         let (out, f16acc, out16) = match out {
             Out::F32(x) => (x, p.f16acc, false),
             Out::F16(x) => (x, p.f16acc, true),
@@ -51,14 +58,25 @@ impl CudaModel {
         } else {
             (&a32 as *const f32 as _, &b32 as *const f32 as _, c32)
         };
-        let slice = (SCRATCH_MAX / k).clamp(1, rows);
+        // fp16 weights (converted at upload) are multiplied in place: no scratch copy
+        let f16w = w.mat.dtype == DT_F16;
+        let slice = if f16w {
+            rows
+        } else {
+            (SCRATCH_MAX / k).clamp(1, rows)
+        };
         let mut r0 = 0;
         while r0 < rows {
             let r = slice.min(rows - r0);
             let sub = w.mat.rows_slice(r0, r);
-            // warp per superblock
-            let cfg = lc((((r * k / 256) as u32).div_ceil(8), 1, 1), 256);
-            launch!(self, &p.k.f["deq_f16"], cfg, "deq"; &sub, &sc)?;
+            let a = if f16w {
+                sub.q
+            } else {
+                // warp per superblock
+                let cfg = lc((((r * k / 256) as u32).div_ceil(8), 1, 1), 256);
+                launch!(self, &p.k.f["deq_f16"], cfg, "deq"; &sub, &sc)?;
+                sc
+            };
             unsafe {
                 cudarc::cublas::result::gemm_ex(
                     *p.k.blas.handle(),
@@ -68,7 +86,7 @@ impl CudaModel {
                     n as i32,
                     k as i32,
                     alpha,
-                    sc as *const _,
+                    a as *const _,
                     h16,
                     k as i32,
                     xh as *const _,
@@ -92,6 +110,45 @@ impl CudaModel {
             launch!(self, &p.k.f["h2f_strided"], cfg, "h2f"; &t16, &ri, &ni, &out, &li)?;
         }
         Ok(())
+    }
+
+    /// K-quant GEMM that dequantizes in registers (w4.cu): skips the fp16 weight scratch pass and,
+    /// for f32 outputs, the fp16 staging + conversion pass.
+    fn gemm_w4(
+        &self,
+        p: &Prefill,
+        w: &DMat,
+        n: usize,
+        out: u64,
+        f16: bool,
+        ldc: usize,
+    ) -> Result<()> {
+        let wp = W4P {
+            m: w.mat,
+            x: self.p(&p.xh),
+            out,
+            ldc: ldc as i32,
+            f16: f16 as i32,
+            n: n as i32,
+        };
+        // 128-row tiles when 256-row ones would not fill two waves of blocks (short prompts)
+        let rows = w.mat.rows as usize;
+        let small = n.div_ceil(64) * rows.div_ceil(256) < 2 * self.nsm as usize;
+        let bm = if small { 128 } else { 256 };
+        let cfg = LaunchConfig {
+            grid_dim: ((n.div_ceil(64) * rows.div_ceil(bm)) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: w4_smem(w.mat.dtype, bm),
+        };
+        let f = match (w.mat.dtype, small) {
+            (DT_Q4K, false) => "w4_q4k",
+            (DT_Q5K, false) => "w4_q5k",
+            (_, false) => "w4_q6k",
+            (DT_Q4K, true) => "w4_q4k_s",
+            (DT_Q5K, true) => "w4_q5k_s",
+            (_, true) => "w4_q6k_s",
+        };
+        launch!(self, &p.k.f[f], cfg, "w4"; &wp)
     }
 
     /// Builds the fp16 GEMM input from a residual/norm or plain f32 rows.

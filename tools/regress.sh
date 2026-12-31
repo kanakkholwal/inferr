@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # GPU regression over the local models: logits vs the f32 CPU reference (short and long prompts),
 # GEMM prefill vs graph prefill on a 1000-token prompt, speculative output == greedy, prompt cache
-# exactness. Prints one row per check and exits 1 on any failure. ~15 min on the 3050 laptop.
+# exactness, tight-VRAM w4 GEMMs vs the CPU reference. One row per check, exit 1 on any failure.
+# ~17 min on the 3050 laptop.
 # usage: tools/regress.sh [model-file ...]
 set -u
 cd "$(dirname "$0")/.."
@@ -51,6 +52,7 @@ run_model() { # file short-name bos limit long-cpu-prompt
   [ -f "$f" ] || { echo "skip $1 (not found)"; return; }
   out=$("$BIN" check -m "$f" -f bench/prompt_tiny.txt --nt 16 $bos 2>&1); judge_check "$n" "cpu check (graphs, 25 tok)" "$lim" "$out"
   out=$(INFERR_FORCE_GEMM=1 "$BIN" check -m "$f" -f "$long" --nt 16 $bos 2>&1); judge_check "$n" "cpu check (gemm, $(basename "$long" .txt))" "$lim" "$out"
+  out=$(INFERR_FORCE_GEMM=1 INFERR_FORCE_W4=1 "$BIN" check -m "$f" -f "$long" --nt 16 $bos 2>&1); judge_check "$n" "cpu check (w4, $(basename "$long" .txt))" "$lim" "$out"
   out=$(INFERR_FORCE_GEMM=1 "$BIN" pathcheck -m "$f" -f bench/prompt_long.txt $bos 2>&1); judge_path "$n" "$lim" "$out"
   out=$("$BIN" spec -m "$f" -f bench/p_code.txt -n 200 --chat --sizes 1,2,4 2>&1 | grep "identical")
   if echo "$out" | grep -q "identical: true"; then report "$n" "spec == greedy" PASS ""; else report "$n" "spec == greedy" FAIL "$out"; fi

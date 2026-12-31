@@ -1,7 +1,10 @@
 use super::*;
 use cudarc::cublas::{CudaBlas, sys as bsys};
 
-const SRC_P: &str = include_str!("../../../kernels/prefill.cu");
+const SRC_P: &str = concat!(
+    include_str!("../../../kernels/prefill.cu"),
+    include_str!("../../../kernels/w4.cu")
+);
 const TQ: u32 = 8;
 /// Largest prefill chunk: past ~2k tokens the dequant is amortized and buffers only cost VRAM.
 const NP_MAX: usize = 2048;
@@ -10,6 +13,11 @@ const NP_MAX: usize = 2048;
 /// 1.5x slower (smaller M per call), so it only kicks in for bigger models.
 const SCRATCH_MAX: usize = 32 << 20;
 const KC: usize = 32;
+/// Scratch-plan chunk size under which plan_prefill switches K-quant GEMMs to w4.cu (Gemma 4, 1011
+/// tokens: w4 1228 vs 912 tok/s at 128-token chunks, 1343 vs 1295 at 256, even at 384).
+const W4_BELOW: usize = 384;
+/// Prompts shorter than this use w4.cu even when the scratch fits (see bulk()).
+const W4_SHORT: usize = 448;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -84,6 +92,26 @@ struct AttnN {
 }
 unsafe impl DeviceRepr for AttnN {}
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct W4P {
+    m: Mat,
+    x: u64,
+    out: u64,
+    ldc: i32,
+    f16: i32,
+    n: i32,
+}
+unsafe impl DeviceRepr for W4P {}
+
+/// Dynamic smem of the w4_* GEMMs for `bm` weight rows per block; mirrors W4Cfg in w4.cu (2 or 3
+/// stages of bm rows x k 128 plus 64 fp16 activation rows, and the decoded scales).
+fn w4_smem(dtype: i32, bm: usize) -> u32 {
+    let ws = if dtype == DT_Q4K { 80 } else { 112 };
+    let stages = if bm == 256 { 2 } else { 3 };
+    (stages * (bm * ws + 64 * 144 * 2) + bm * 16) as u32
+}
+
 /// Large-chunk prefill buffers; shares KV caches, conv rings and GDN state with the decode path.
 /// Prefill kernels and cuBLAS handle: built once per model and kept, since reloading the module
 /// (a driver JIT) and creating the handle cost more than a short prefill.
@@ -106,10 +134,9 @@ pub(super) struct Prefill {
     xh: CudaSlice<u16>,
     /// f32 GEMM inputs produced between matmuls (conv / attention / GDN outputs)
     y32: CudaSlice<f32>,
-    // Decision (code): dequant + cuBLAS fp16. Int8 MMQ lost 3 times (last: 0-5% faster, failed Gemma 4's
-    // CPU check at per-256 activation scales); fp16 with in-register dequant was accurate (LFM3 diff
-    // 0.070 vs 0.088) but 228 vs 161 ms, loads exposed at one block per SM. Beating cuBLAS needs a
-    // Marlin-style kernel (weights to registers). Details: notes/techdebt.md 2026-12-31.
+    // Decision (code): dequant + cuBLAS fp16 by default; w4.cu (in-register dequant, more accurate) only
+    // when VRAM forces small chunks: 203 vs 161 ms on LFM3 at full size. Int8 MMQ lost 3 times (last:
+    // 0-5% faster, failed Gemma 4's CPU check at per-256 activation scales). notes/techdebt.md 2026-12-31.
     x: [CudaSlice<f32>; 2],
     fbuf: CudaSlice<f32>,
     obuf: CudaSlice<f32>,
@@ -195,6 +222,12 @@ impl CudaModel {
         let fresh = self.pf.borrow().is_none();
         let free0 = self.ctx.mem_get_info().map(|m| m.0).unwrap_or(0);
         let size = chunk_size(toks.len(), self.np.get().min(self.swa_room()));
+        // Decision (code): w4.cu unless the prompt is long and fits one chunk. The dequant pass is a fixed
+        // cost per chunk (LFM3 22 ms, Gemma 4 60 ms); cuBLAS only wins once one pass covers 448+
+        // tokens (LFM3 933 tok: 4865 vs 4478 tok/s; 301 tok: 3185 vs 4118). Depends on the length only.
+        let one_chunk_long = toks.len() >= W4_SHORT && toks.len() <= self.np.get();
+        self.w4_run
+            .set(self.w4.get() || (!one_chunk_long && !crate::settings::get().no_w4));
         let p = self.prefill_ctx(size)?;
         let mut i = 0;
         while i < toks.len() {

@@ -7,15 +7,30 @@ impl CudaModel {
     /// buffers that captured CUDA graphs still pointed at.
     pub(in crate::cuda) fn plan_prefill(&self) -> Result<()> {
         let s = crate::settings::get();
-        let (per_tok, wmax) = self.prefill_need();
-        let (free, _) = self.ctx.mem_get_info()?;
+        let (free0, _) = self.ctx.mem_get_info()?;
         // Decision (code): size for what is free now, even if the buffers must then be released and
         // reallocated per prompt. Reserving the release threshold too cut Gemma 4 below the GEMM
         // path (prefill 1400 -> 230 tok/s) and shrank Qwen3.5's chunks (393 tokens: 452 -> 1093 ms).
-        let free = free.saturating_sub(2 * wmax.min(SCRATCH_MAX));
-        let mut np = s
-            .prefill_chunk
-            .unwrap_or_else(|| chunk_tokens(free, per_tok));
+        let plan = |w4: bool| {
+            let (per_tok, wmax) = self.prefill_need(w4);
+            let free = free0.saturating_sub(2 * wmax.min(SCRATCH_MAX));
+            (chunk_tokens(free, per_tok), per_tok, free)
+        };
+        let (mut np, mut per_tok, mut free) = plan(false);
+        // Decision (code): below W4_BELOW-token chunks the per-chunk dequant (Gemma 4 ~60 ms) costs more
+        // than w4.cu's slower GEMM (~1.5x cuBLAS); below 64 the old fallback was 32-token graphs
+        // (Gemma 4: 366 tok/s vs w4 1228 at 128-token chunks).
+        let mut w4 = s.force_w4;
+        if w4 || (!s.no_w4 && np < W4_BELOW) {
+            let (np_w, pt, fr) = plan(true);
+            if s.force_w4 || (np_w >= 64 && np_w > np) {
+                (np, per_tok, free, w4) = (np_w, pt, fr, true);
+            }
+        }
+        self.w4.set(w4);
+        if let Some(c) = s.prefill_chunk {
+            np = c;
+        }
         if np < 64 {
             if s.force_gemm {
                 np = 64;
@@ -27,7 +42,11 @@ impl CudaModel {
         if s.verbose {
             eprintln!(
                 "prefill plan: {} chunk {np} tokens ({} KiB/token, {} MiB free after scratch)",
-                if self.gemm.get() { "GEMM" } else { "graphs" },
+                match (self.gemm.get(), w4) {
+                    (false, _) => "graphs",
+                    (true, false) => "GEMM",
+                    (true, true) => "GEMM (w4)",
+                },
                 per_tok >> 10,
                 free >> 20
             );
@@ -78,6 +97,7 @@ impl CudaModel {
             ("GdnPN", std::mem::size_of::<GdnN>()),
             ("KvP", std::mem::size_of::<KvP>()),
             ("AttnN", std::mem::size_of::<AttnN>()),
+            ("W4P", std::mem::size_of::<W4P>()),
         ];
         let module = self.compile_module(&defs, SRC_P, &layouts)?;
         let mut f = HashMap::new();
@@ -102,6 +122,12 @@ impl CudaModel {
             "h2f_strided",
             "gelu_mul_pl",
             "ple_build_n",
+            "w4_q4k",
+            "w4_q5k",
+            "w4_q6k",
+            "w4_q4k_s",
+            "w4_q5k_s",
+            "w4_q6k_s",
         ] {
             f.insert(n, module.load_function(n)?);
         }
@@ -131,6 +157,19 @@ impl CudaModel {
                 )?;
             }
         }
+        for (k, dt, bm) in [
+            ("w4_q4k", DT_Q4K, 256),
+            ("w4_q5k", DT_Q5K, 256),
+            ("w4_q6k", DT_Q6K, 256),
+            ("w4_q4k_s", DT_Q4K, 128),
+            ("w4_q5k_s", DT_Q5K, 128),
+            ("w4_q6k_s", DT_Q6K, 128),
+        ] {
+            f[k].set_attribute(
+                sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                w4_smem(dt, bm) as i32,
+            )?;
+        }
         let k = Rc::new(PrefillKern {
             _module: module,
             f,
@@ -158,7 +197,7 @@ impl CudaModel {
             let e = c.n_embd;
             // bigger chunks amortize the per-GEMM weight dequant; size to what VRAM allows after the
             // fp16 scratch (largest weight)
-            let (per_tok, wmax) = self.prefill_need();
+            let (per_tok, wmax) = self.prefill_need(self.w4.get());
             let kmax = c.n_ff.max(e).max(c.q_dim()).max(c.gdn_v_dim());
             let proj_w = (if c.gate_in_q {
                 2 * c.q_dim() + 2 * c.kv_dim()
@@ -183,13 +222,13 @@ impl CudaModel {
                 );
             }
             let k = self.prefill_kern()?;
-            let (wmax, rmax) = self.weight_extents();
+            let (wmax, rmax) = self.weight_extents(self.w4.get());
             let st = &self.stream;
             let z = |n: usize| st.alloc_zeros::<f32>(n);
             let h = |n: usize| st.alloc_zeros::<u16>(n);
             let p = Prefill {
                 k,
-                scratch: h(wmax.min(SCRATCH_MAX))?,
+                scratch: h(wmax.min(SCRATCH_MAX).max(1))?,
                 tmp16: h(np * rmax)?,
                 // fp16 accumulation runs at 2x the fp32-accumulate rate on GeForce tensor cores (llama.cpp's default too)
                 f16acc: !crate::settings::get().gemm_f32,
@@ -221,7 +260,7 @@ impl CudaModel {
 
     /// out[n][ldc] (f32, first `rows` columns) = x[n][K] (f16) . W^T
     /// (activation bytes per prefill token, largest weight element count) for the GEMM path.
-    pub(in crate::cuda) fn prefill_need(&self) -> (usize, usize) {
+    pub(in crate::cuda) fn prefill_need(&self, w4: bool) -> (usize, usize) {
         let c = &self.cfg;
         let e = c.n_embd;
         let kmax = c.n_ff.max(e).max(c.q_dim()).max(c.gdn_v_dim());
@@ -234,7 +273,7 @@ impl CudaModel {
             .max(3 * e)
             .max(c.gdn_conv_dim() + c.gdn_v_dim() + 2 * c.gdn_vheads);
         let ple_rb = self.ple_map.as_ref().map_or(0, |m| m.2);
-        let (wmax, rmax) = self.weight_extents();
+        let (wmax, rmax) = self.weight_extents(w4);
         let per_tok = 2 * (kmax + c.q_dim().max(c.gdn_v_dim()).max(e) + c.n_ff)
             + 2 * c.n_ff
             + 4 * (4 * e + proj_w + c.gdn_conv_dim() + c.gdn_v_dim() + c.q_dim())
@@ -260,8 +299,9 @@ impl CudaModel {
             .sum()
     }
 
-    /// (largest weight element count, largest row count) over every matrix the GEMM path dequantizes.
-    pub(in crate::cuda) fn weight_extents(&self) -> (usize, usize) {
+    /// (largest element count of a matrix that goes through the fp16 scratch, largest row count of
+    /// any GEMM matrix). fp16 weights never need the scratch; K-quants skip it in w4 mode.
+    pub(in crate::cuda) fn weight_extents(&self, w4: bool) -> (usize, usize) {
         let mut mats: Vec<&DMat> = vec![];
         for l in &self.layers {
             mats.extend([&l.gate, &l.up, &l.down]);
@@ -291,8 +331,10 @@ impl CudaModel {
         if let Some(m) = &self.pl_proj {
             mats.push(m);
         }
+        let scratch = |d: i32| d != DT_F16 && !(w4 && matches!(d, DT_Q4K | DT_Q5K | DT_Q6K));
         let wmax = mats
             .iter()
+            .filter(|m| scratch(m.mat.dtype))
             .map(|m| m.mat.rows as usize * m.mat.k as usize)
             .max()
             .unwrap_or(0);
