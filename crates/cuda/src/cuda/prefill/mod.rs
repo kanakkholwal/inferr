@@ -254,22 +254,9 @@ impl CudaModel {
                     self.stream.cu_stream(),
                 )?
             };
-            if let Some((map, off, rb)) = &self.ple_map {
-                let mut raw = vec![0u8; n * rb];
-                for (j, &t) in toks[i..i + n].iter().enumerate() {
-                    let src = off + t as usize * rb;
-                    raw[j * rb..(j + 1) * rb].copy_from_slice(&map[src..src + rb]);
-                }
-                unsafe {
-                    cudarc::driver::result::memcpy_htod_async(
-                        self.p(&p.ple_raw),
-                        &raw,
-                        self.stream.cu_stream(),
-                    )?
-                };
-            }
             let last = head && i + n == toks.len();
-            let (cur, rows) = self.prefill_chunk(&p, n, last.then_some(pos0 + i + n - 1))?;
+            let (cur, rows) =
+                self.prefill_chunk(&p, &toks[i..i + n], last.then_some(pos0 + i + n - 1))?;
             if last {
                 self.chunk_head(&p, rows, n, cur)?;
             }

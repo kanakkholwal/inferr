@@ -8,14 +8,14 @@ impl CudaModel {
     pub(in crate::cuda) fn prefill_chunk(
         &self,
         p: &Prefill,
-        n: usize,
+        toks: &[u32],
         head: Option<usize>,
     ) -> Result<(usize, usize)> {
         let c = &self.cfg;
         let e = c.n_embd;
         let eps = c.eps;
         let mut pos = self.ctl_p(CTL_POS);
-        let mut n = n;
+        let mut n = toks.len();
         let proj = self.p(&p.proj);
         let mut cur = 0usize;
         {
@@ -25,18 +25,9 @@ impl CudaModel {
             launch!(self, &p.k.f["embed_n"], cfg, "embed"; &self.emb.mat, &tok, &x, &sc)?;
         }
         let npl = c.n_pl;
-        if let (Some(plp), Some(pln)) = (&self.pl_proj, &self.pl_norm) {
+        if let Some(plp) = &self.pl_proj {
             self.prep_plain(p, self.p(&p.x[0]), e, n)?;
             self.gemm(p, plp, n, Out::F32(self.p(&p.inp_pl)), c.n_layer * npl)?;
-            let (pj, raw, pw, out) = (
-                self.p(&p.inp_pl),
-                self.p(&p.ple_raw),
-                self.p(pln),
-                self.p(&p.inp_pl),
-            );
-            let (nl, np_i, ee) = (c.n_layer as i32, npl as i32, eps * e as f32);
-            let cfg = lc((c.n_layer as u32, n as u32, 1), npl as u32);
-            launch!(self, &p.k.f["ple_build_n"], cfg, "ple_build"; &pj, &raw, &pw, &out, &nl, &np_i, &ee)?;
         }
         // residual update still pending from the previous layer: (branch output, its post-norm, scale)
         let pending = |il: usize| -> (u64, u64, f32) {
@@ -90,6 +81,11 @@ impl CudaModel {
                 Mixer::Gdn { .. } => self.chunk_gdn(p, n, l, proj, pos)?,
                 Mixer::Attn { .. } => self.chunk_attn(p, n, l, proj, pos)?,
             }
+            if il == 0 {
+                // layer 0's PLE block is the first reader: the host gathers the rows while the GPU
+                // runs the embedding and layer 0's attention (it sat idle 6 ms at 1012 tokens)
+                self.build_ple(p, toks)?;
+            }
             cur = self.chunk_ffn(p, n, il, l, cur)?;
         }
         // GDN state is committed directly; nothing pending for the next step
@@ -97,6 +93,20 @@ impl CudaModel {
         let cfg = lc((1, 1, 1), 1);
         launch!(self, &p.k.f["set_int"], cfg, "commit0"; &cm, &zero)?;
         Ok((cur, n))
+    }
+
+    /// Gemma 4 per-layer inputs: uploads the tokens' table rows and normalizes the projection
+    /// (already in inp_pl) with them, in place.
+    fn build_ple(&self, p: &Prefill, toks: &[u32]) -> Result<()> {
+        let (Some(raw), Some(pln)) = (self.gather_ple(toks), &self.pl_norm) else {
+            return Ok(());
+        };
+        self.upload_bytes(self.p(&p.ple_raw), &raw)?;
+        let c = &self.cfg;
+        let (pj, raw, pw) = (self.p(&p.inp_pl), self.p(&p.ple_raw), self.p(pln));
+        let (nl, np_i, ee) = (c.n_layer as i32, c.n_pl as i32, c.eps * c.n_embd as f32);
+        let cfg = lc((c.n_layer as u32, toks.len() as u32, 1), c.n_pl as u32);
+        launch!(self, &p.k.f["ple_build_n"], cfg, "ple_build"; &pj, &raw, &pw, &pj, &nl, &np_i, &ee)
     }
 
     /// Copies row n-1 of a [n][w] f32 buffer to row 0.

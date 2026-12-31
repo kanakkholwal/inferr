@@ -317,26 +317,44 @@ impl CudaModel {
         self.set_commit(0)
     }
 
+    /// Per-layer embedding rows of `toks` (Gemma 4) from the file mapping; None for other models.
+    /// Threads past 64 tokens: on a cold page cache every row faults (1012 tokens: 59 ms on one).
+    pub(super) fn gather_ple(&self, toks: &[u32]) -> Option<Vec<u8>> {
+        let (map, off, rb) = self.ple_map.as_ref()?;
+        let (map, off, rb) = (&map[..], *off, *rb);
+        let mut hs = vec![0u8; toks.len() * rb];
+        let fill = |dst: &mut [u8], ts: &[u32]| {
+            for (d, &t) in dst.chunks_mut(rb).zip(ts) {
+                let src = off + t as usize * rb;
+                d.copy_from_slice(&map[src..src + rb]);
+            }
+        };
+        if toks.len() < 64 {
+            fill(&mut hs, toks);
+        } else {
+            let per = toks.len().div_ceil(8);
+            std::thread::scope(|s| {
+                for (dst, ts) in hs.chunks_mut(per * rb).zip(toks.chunks(per)) {
+                    s.spawn(move || fill(dst, ts));
+                }
+            });
+        }
+        Some(hs)
+    }
+
+    /// Pageable upload on purpose: the driver stages it before returning, so back-to-back steps
+    /// can't overwrite rows a queued copy hasn't read yet (a pinned buffer did).
+    pub(super) fn upload_bytes(&self, dst: u64, src: &[u8]) -> Result<()> {
+        unsafe { cudarc::driver::result::memcpy_htod_async(dst, src, self.stream.cu_stream())? };
+        Ok(())
+    }
+
     /// Uploads the per-layer embedding rows of `toks` (Gemma 4); a no-op for other models.
     pub(super) fn upload_ple(&self, toks: &[u32]) -> Result<()> {
-        let Some((map, off, rb)) = &self.ple_map else {
-            return Ok(());
-        };
-        // pageable staging on purpose: the driver copies it before returning, so back-to-back
-        // prefill chunks can't overwrite rows a queued copy hasn't read yet (a pinned buffer did)
-        let mut hs = vec![0u8; toks.len() * rb];
-        for (i, &t) in toks.iter().enumerate() {
-            let src = off + t as usize * rb;
-            hs[i * rb..(i + 1) * rb].copy_from_slice(&map[src..src + rb]);
+        match self.gather_ple(toks) {
+            Some(hs) => self.upload_bytes(self.p(&self.ple_raw), &hs),
+            None => Ok(()),
         }
-        unsafe {
-            cudarc::driver::result::memcpy_htod_async(
-                self.p(&self.ple_raw),
-                &hs,
-                self.stream.cu_stream(),
-            )?
-        };
-        Ok(())
     }
 
     pub fn set_tokens(&self, toks: &[u32]) -> Result<()> {
