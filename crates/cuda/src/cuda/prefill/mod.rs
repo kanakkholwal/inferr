@@ -106,9 +106,10 @@ pub(super) struct Prefill {
     xh: CudaSlice<u16>,
     /// f32 GEMM inputs produced between matmuls (conv / attention / GDN outputs)
     y32: CudaSlice<f32>,
-    // Decision (code): dequant + cuBLAS fp16. Int8 MMQ straight from K-quant blocks lost twice:
-    // 64x64 tiles ~12 TOPS (LFM3 267 vs 196 ms); 128x128/256 threads 557 vs 400 ms (Qwen3.5, 940
-    // tokens), ~300 ms of it smem staging/unpack with the math stubbed out. First is in 3b1d54f^.
+    // Decision (code): dequant + cuBLAS fp16. Int8 MMQ lost 3 times: 64x64 tiles (3b1d54f^); 128x128
+    // 557 vs 400 ms (smem unpack); cp.async raw blocks + Q8_K activations only 0-5% faster (issue-bound,
+    // not mma-bound) and per-256 activation scales failed Gemma 4's CPU check (1.71 > 1.5). Per-32
+    // scales bring back per-sub-block float math. Third kernel: notes/techdebt.md 2026-12-31.
     x: [CudaSlice<f32>; 2],
     fbuf: CudaSlice<f32>,
     obuf: CudaSlice<f32>,
