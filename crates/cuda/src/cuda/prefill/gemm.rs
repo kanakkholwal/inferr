@@ -178,9 +178,9 @@ fn w4_pick(n: usize, rows: usize, nsm: usize) -> (usize, usize, usize) {
     if let Some(v) = crate::settings::get().w4_variant {
         return v;
     }
-    // Block time ~ (nt + 4) * rows, 256-row blocks 10% cheaper per row (LFM3, 960 padded tokens:
-    // nt 8 188 ms, 6 204; 320: nt 8 64, 5 82), in waves of one block per SM. 138 tokens: 3 tiles
-    // of 48, not 3 of 64.
+    // Block time ~ (8-token groups + 4) * rows, 256-row blocks 10% cheaper per row (LFM3, 960
+    // padded tokens: nt 8 188 ms, 6 204; 320: nt 8 64, 5 82), in waves of one block per SM. The
+    // last tile skips its padding groups, so cost uses the mean active groups per tile.
     const CAND: [(usize, usize, usize); 6] = [
         (256, 8, 2),
         (128, 8, 3),
@@ -190,8 +190,10 @@ fn w4_pick(n: usize, rows: usize, nsm: usize) -> (usize, usize, usize) {
         (128, 4, 2),
     ];
     let cost = |&(bm, nt, _): &(usize, usize, usize)| {
-        let waves = (n.div_ceil(nt * 8) * rows.div_ceil(bm)).div_ceil(nsm);
-        waves * (nt + 4) * if bm == 256 { 180 } else { 100 }
+        let tn = n.div_ceil(nt * 8);
+        let waves = (tn * rows.div_ceil(bm)).div_ceil(nsm);
+        // x8 keeps the mean group count integral
+        waves * (8 * n.div_ceil(8) / tn + 32) * if bm == 256 { 180 } else { 100 }
     };
     *CAND.iter().min_by_key(|c| cost(c)).unwrap()
 }

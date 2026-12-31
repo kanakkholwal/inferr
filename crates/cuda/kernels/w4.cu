@@ -46,7 +46,7 @@ template <int DT, int BM, int NT, int ST_> struct W4Cfg {
 // Block = BM rows x BN tokens, 8 warps of BM/8 x BN. out[t][r] = sum_k W[r][k] * x[t][k].
 // A thread owns 4 consecutive k per 16-wide mma step (slots tq*2, tq*2+1, 8+tq*2, 9+tq*2); the
 // activation fragment uses the same order, so both come from contiguous 32/64-bit shared loads.
-template <int DT, int BM, int NT, int ST>
+template <int DT, int BM, int NT, int ST, bool PART>
 __device__ void w4_body(const W4P& p) {
     using C = W4Cfg<DT, BM, NT, ST>;
     constexpr int MT = BM / 128, BN = C::BN;   // 16-row m-tiles per warp
@@ -104,6 +104,9 @@ __device__ void w4_body(const W4P& p) {
     };
 
     unsigned char* tab = sw4 + C::ST * C::SB;
+    // PART (the last token tile): mma only the 8-token groups holding real tokens. A separate
+    // instantiation: the guard in the full-tile loop cost 10-14% on long prompts.
+    const int nact = min(NT, (p.n - n0 + 7) >> 3);
     // Scales stay off the barrier path: a lane decodes 16 B of one row-half (4 Q4K/Q5K (d*sc, -dmin*m)
     // or 8 Q6K d*sc) a stage ahead, from a header fetched to registers a superblock ahead. Products
     // are exact before one fp16 rounding, as before.
@@ -217,6 +220,7 @@ __device__ void w4_body(const W4P& p) {
                             }
 #pragma unroll
                         for (int nt = 0; nt < NT; nt++) {
+                            if (PART && nt >= nact) break;
                             const uint2 bv = *(const uint2*)(a + (wn + nt * 8 + g) * WK_AS + e0 + tq * 4);
 #pragma unroll
                             for (int mt = 0; mt < MT; mt++) mma_h16(c[mt][nt], A[mt][0], A[mt][1], A[mt][2], A[mt][3], bv.x, bv.y);
@@ -259,6 +263,7 @@ __device__ void w4_body(const W4P& p) {
                             }
 #pragma unroll
                         for (int nt = 0; nt < NT; nt++) {
+                            if (PART && nt >= nact) break;
                             const uint2 bv = *(const uint2*)(a + (wn + nt * 8 + g) * WK_AS + e0 + tq * 4);
 #pragma unroll
                             for (int mt = 0; mt < MT; mt++) mma_h16(c[mt][nt], A[mt][0], A[mt][1], A[mt][2], A[mt][3], bv.x, bv.y);
@@ -318,7 +323,16 @@ __device__ void w4_body(const W4P& p) {
     }
 }
 
-#define W4_ENTRY(dt, name, bm, nt, st)     extern "C" __global__ void __launch_bounds__(WK_NTH) w4_##name##_##bm##_##nt##_##st(W4P p) { w4_body<dt, bm, nt, st>(p); }
+template <int BM, int NT> __device__ __forceinline__ bool w4_last_tile(const W4P& p) {
+    const int tn = (p.n + NT * 8 - 1) / (NT * 8), tm = (p.m.rows + BM - 1) / BM;
+    const int grp = blockIdx.x / (8 * tn), gm = min(8, tm - grp * 8), loc = blockIdx.x - grp * 8 * tn;
+    return p.n % (NT * 8) != 0 && loc / gm == tn - 1;   // same block order as w4_body
+}
+#define W4_ENTRY(dt, name, bm, nt, st)                                                         \
+    extern "C" __global__ void __launch_bounds__(WK_NTH) w4_##name##_##bm##_##nt##_##st(W4P p) { \
+        if (w4_last_tile<bm, nt>(p)) w4_body<dt, bm, nt, st, true>(p);                         \
+        else w4_body<dt, bm, nt, st, false>(p);                                                \
+    }
 #define W4_ALL(bm, nt, st) W4_ENTRY(DT_Q4K, q4k, bm, nt, st) W4_ENTRY(DT_Q5K, q5k, bm, nt, st) W4_ENTRY(DT_Q6K, q6k, bm, nt, st)
 W4_ALL(256, 8, 2)
 W4_ALL(128, 8, 3)
